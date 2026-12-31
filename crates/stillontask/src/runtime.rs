@@ -336,6 +336,11 @@ impl Runtime {
         self.config_error
     }
 
+    /// Path of the `config.toml` this runtime loaded (and reloads from).
+    pub fn config_path(&self) -> &Path {
+        &self.paths.config
+    }
+
     /// Marks the snapshot as changed so the next eligible save writes it.
     pub fn mark_dirty(&mut self) {
         self.dirty = true;

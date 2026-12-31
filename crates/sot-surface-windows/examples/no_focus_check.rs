@@ -9,6 +9,8 @@
 //!    `WM_LBUTTONUP`, verify the event and the unchanged foreground window.
 //! 2. Auto-dismiss path: timed card closes itself with `TimedOut`.
 //! 3. External close path: `CardHandle::close()` reports `Dismissed`.
+//! 4. Zero-button notice bar: compact layout, layered alpha, click does not
+//!    activate or emit a button event, and the timer reports `TimedOut`.
 //!
 //! The foreground window is sampled with `GetForegroundWindow()` before, during
 //! and after each step and must never change. Clicks are injected with
@@ -26,9 +28,10 @@ use sot_surface_windows::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, HTCLIENT, IsWindow, IsWindowVisible,
-    MA_NOACTIVATE, PostMessageW, SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GWL_EXSTYLE, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowLongPtrW, HTCLIENT,
+    IsWindow, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MA_NOACTIVATE,
+    PostMessageW, SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 #[derive(Default)]
@@ -56,6 +59,16 @@ fn foreground() -> isize {
 
 fn hwnd(raw: isize) -> HWND {
     HWND(raw as *mut c_void)
+}
+
+/// Returns the window alpha when `LWA_ALPHA` is in effect, else `None`.
+fn layered_alpha(target: HWND) -> Option<u8> {
+    let mut alpha = 0_u8;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+    // SAFETY: valid out-pointers for an existing window; failures return None.
+    let ok =
+        unsafe { GetLayeredWindowAttributes(target, None, Some(&mut alpha), Some(&mut flags)) };
+    (ok.is_ok() && flags.0 & LWA_ALPHA.0 != 0).then_some(alpha)
 }
 
 fn post_mouse(target: HWND, msg: u32, x: i32, y: i32) {
@@ -137,6 +150,16 @@ fn scenario_click(checks: &mut Checks, fg: isize) {
         "window styles include NOACTIVATE | TOOLWINDOW | TOPMOST",
         ex_style & wanted == wanted,
         format!("ex_style={ex_style:#x}, wanted bits={wanted:#x}"),
+    );
+    checks.check(
+        "window has WS_EX_LAYERED for translucency",
+        ex_style & WS_EX_LAYERED.0 == WS_EX_LAYERED.0,
+        format!("ex_style={ex_style:#x}"),
+    );
+    checks.check(
+        "layered alpha is ~90-93% opaque",
+        layered_alpha(target).is_some_and(|alpha| (228..=238).contains(&alpha)),
+        format!("alpha={:?} of 255", layered_alpha(target)),
     );
     checks.check(
         "window is visible after show",
@@ -307,6 +330,87 @@ fn scenario_auto_dismiss(checks: &mut Checks, fg: isize) {
     );
 }
 
+fn scenario_notice_bar(checks: &mut Checks, fg: isize) {
+    println!("\n[4] zero-button notice bar");
+    let spec = CardSpec {
+        title: "Paused".to_string(),
+        body: "Nudges are paused until 15:00.".to_string(),
+        buttons: vec![],
+        auto_dismiss_ms: Some(600),
+        accent: None,
+    };
+    let card = match CardHandle::show(spec, |_| {}) {
+        Ok(c) => c,
+        Err(err) => {
+            checks.check("notice bar shown", false, format!("{err}"));
+            return;
+        }
+    };
+    let layout = card.layout();
+    let w_dip = layout.width as f32 / layout.scale;
+    let h_dip = layout.height as f32 / layout.scale;
+    checks.check(
+        "notice bar is compact (~300..=330 x 52..=64 DIP, DPI rounding allowed)",
+        layout.notice
+            && (300.0..=330.0).contains(&w_dip)
+            && (52.0..=64.5).contains(&h_dip)
+            && layout.buttons.is_empty(),
+        format!(
+            "notice={} {}x{} px = {w_dip:.1}x{h_dip:.1} DIP at scale {:.2}, buttons={}",
+            layout.notice,
+            layout.width,
+            layout.height,
+            layout.scale,
+            layout.buttons.len()
+        ),
+    );
+    let target = hwnd(card.hwnd());
+    checks.check(
+        "notice bar keeps NOACTIVATE | TOOLWINDOW | TOPMOST | LAYERED",
+        // SAFETY: read-only style query on the live notice window.
+        unsafe {
+            let ex = GetWindowLongPtrW(target, GWL_EXSTYLE) as u32;
+            let wanted = (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED).0;
+            ex & wanted == wanted
+        },
+        format!("ex_style={:#x}", unsafe {
+            GetWindowLongPtrW(target, GWL_EXSTYLE) as u32
+        }),
+    );
+    checks.check(
+        "notice bar layered alpha is ~90-93% opaque",
+        layered_alpha(target).is_some_and(|alpha| (228..=238).contains(&alpha)),
+        format!("alpha={:?} of 255", layered_alpha(target)),
+    );
+    // Clicking the notice bar must neither activate nor emit a button event.
+    let (cx, cy) = (layout.width / 2, layout.height / 2);
+    post_mouse(target, WM_LBUTTONDOWN, cx, cy);
+    post_mouse(target, WM_LBUTTONUP, cx, cy);
+    let early = card.wait(Duration::from_millis(150));
+    checks.check(
+        "clicking the notice bar emits no button event",
+        early.is_none(),
+        format!("{early:?}"),
+    );
+    checks.check(
+        "foreground unchanged after clicking the notice bar",
+        foreground() == fg,
+        format!("{fg:#x} -> {:#x}", foreground()),
+    );
+    let event = card.wait(Duration::from_secs(3));
+    checks.check(
+        "notice bar reports TimedOut",
+        event == Some(CardEvent::TimedOut),
+        format!("{event:?}"),
+    );
+    drop(card);
+    checks.check(
+        "foreground unchanged after notice bar closed",
+        foreground() == fg,
+        format!("{fg:#x} -> {:#x}", foreground()),
+    );
+}
+
 fn main() {
     let dpi_set = enable_per_monitor_dpi();
     println!("Per-Monitor-V2 DPI call succeeded: {dpi_set}");
@@ -324,6 +428,7 @@ fn main() {
     scenario_click(&mut checks, fg);
     scenario_click_empty_area(&mut checks, fg);
     scenario_auto_dismiss(&mut checks, fg);
+    scenario_notice_bar(&mut checks, fg);
 
     println!(
         "\nno_focus_check: {} passed, {} failed; foreground window {} throughout",

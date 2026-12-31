@@ -5,6 +5,7 @@ use core::mem::size_of;
 use std::cell::{RefCell, RefMut};
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,8 +26,8 @@ use sot_platform_windows::power::{
 use sot_platform_windows::session::{self, NotificationState};
 use sot_platform_windows::single_instance::SingleInstance;
 use sot_surface_windows::{
-    CardEvent, CardHandle, CardSpec, SurfaceError, TodayHandle, TodayRule, TodayViewModel,
-    TodayWindow,
+    CardEvent, CardHandle, CardSpec, SaveCallback, SettingsHandle, SettingsModel, SettingsWindow,
+    SurfaceError, TodayHandle, TodayRule, TodayViewModel, TodayWindow,
 };
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -49,11 +50,12 @@ use crate::cli::{BenchmarkArgs, Cli};
 use crate::log::Logger;
 use crate::nudge::{
     BTN_BACK_TO_IT, BTN_DONE, BTN_FIVE_MORE, DeliveryChannel, PendingEffect, ShowGate,
-    card_content, card_spec, defer, delivery_channel, expire_pending, generic_notification_content,
+    card_content, card_spec, defer, delivery_channel, expire_pending, notification_bar_spec,
     preview_card_spec, rule_label, show_allowed, snooze_allowed, take_live, trigger_code,
 };
 use crate::paths::{self, AppPaths};
 use crate::runtime::Runtime;
+use crate::settings_map;
 use crate::tray::{self, TrayIcon};
 use crate::{WM_APP_FOREGROUND, WM_APP_TRAY};
 
@@ -125,6 +127,10 @@ struct AppState {
     pending: Option<PendingEffect>,
     /// The single Today window while open, if any.
     today: Option<TodayHandle>,
+    /// The single Settings window while open, if any.
+    settings: Option<SettingsHandle>,
+    /// Set by the Settings save callback; drained on the next tick to reload.
+    settings_flag: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -160,6 +166,8 @@ impl AppState {
             active_card: None,
             pending: None,
             today: None,
+            settings: None,
+            settings_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -657,6 +665,8 @@ fn tick_runtime(state: &mut AppState, now: Instant) {
     let wall = current_now();
     // Card input first, so a click this second is recorded before the tick.
     poll_card(state, wall, now);
+    // Then drain Settings close/save before ticking with the live config.
+    poll_settings(state);
 
     let exe = state
         .activity
@@ -701,9 +711,9 @@ fn tick_runtime(state: &mut AppState, now: Instant) {
     let can_show = allowed && state.active_card.is_none();
 
     // At most one effect per tick. A new effect supersedes any older pending one.
-    // Warning80/FiveMinLeft go to the generic notification channel and never
-    // open a card; if the notification cannot be shown they are deferred once
-    // and dropped on the next failed attempt instead of retrying forever.
+    // Warning80/FiveMinLeft go to the compact notification bar (no buttons, no
+    // target names); if it cannot be shown they are deferred once and dropped
+    // on the next failed attempt instead of retrying forever.
     if let Some(effect) = effects.into_iter().next() {
         state.pending = None;
         if can_show {
@@ -891,11 +901,11 @@ fn poll_card(state: &mut AppState, wall: Now, now: Instant) {
 }
 
 /// Delivers `effect` on its trigger's channel. Returns `false` only when a
-/// generic notification could not be shown, so the caller can defer it; card
+/// notification bar could not be shown, so the caller can defer it; card
 /// delivery keeps its original best-effort behavior (log on failure only).
 fn deliver_effect(state: &mut AppState, effect: &Effect, now: Instant) -> bool {
     match delivery_channel(effect.trigger) {
-        DeliveryChannel::GenericNotification => show_generic_notification(state, effect),
+        DeliveryChannel::NotificationBar => show_notification_bar(state, effect, now),
         DeliveryChannel::Card => {
             show_effect_card(state, effect, now);
             true
@@ -903,26 +913,26 @@ fn deliver_effect(state: &mut AppState, effect: &Effect, now: Instant) -> bool {
     }
 }
 
-/// Shows the target-free tray balloon for a warning trigger and logs it.
-/// Returns `false` when the tray is missing or the shell rejects the balloon.
-fn show_generic_notification(state: &mut AppState, effect: &Effect) -> bool {
-    let Some(content) = generic_notification_content(effect.trigger) else {
+/// Shows the compact, buttonless, target-free notification bar for a warning
+/// trigger and logs it. Uses the preview-style card lifecycle so the tick
+/// drains/closes it. Returns `false` when the surface rejects it.
+fn show_notification_bar(state: &mut AppState, effect: &Effect, now: Instant) -> bool {
+    let Some(spec) = notification_bar_spec(effect.trigger) else {
         return false;
     };
-    let shown = match state.tray.as_mut() {
-        Some(tray) => tray.show_balloon(&content.title, &content.body),
-        None => false,
-    };
-    if shown {
-        let line = format!(
-            "nudge notified rule={} trigger={} level={}",
-            effect.rule_id,
-            trigger_code(effect.trigger),
-            effect.level
-        );
-        log_line(state, &line);
+    match show_card(state, spec, None, true, now) {
+        Ok(()) => {
+            let line = format!(
+                "nudge notified rule={} trigger={} level={}",
+                effect.rule_id,
+                trigger_code(effect.trigger),
+                effect.level
+            );
+            log_line(state, &line);
+            true
+        }
+        Err(_) => false,
     }
-    shown
 }
 
 /// Shows the card for `effect` using the current rule status for usage stats.
@@ -1110,6 +1120,7 @@ fn on_tray_message(state: &mut AppState, lparam: LPARAM) {
 fn handle_menu_command(state: &mut AppState, command: u32) {
     match command {
         tray::MENU_TODAY => open_today(state),
+        tray::MENU_SETTINGS => open_settings(state),
         tray::MENU_PAUSE => toggle_pause(state, Instant::now()),
         tray::MENU_RELOAD_CONFIG => reload_config(state),
         tray::MENU_OPEN_CONFIG => open_config_folder(state),
@@ -1243,6 +1254,105 @@ fn refresh_today(state: &mut AppState, now: Instant) {
     }
 }
 
+/// Opens the Settings window, or refreshes it when already open.
+fn open_settings(state: &mut AppState) {
+    let Some(runtime) = state.runtime.as_ref() else {
+        log_line(state, "settings open skipped (no runtime)");
+        return;
+    };
+    let autostart_enabled = autostart::is_autostart_enabled().unwrap_or(false);
+    let current_config = runtime.engine().config().clone();
+    if let Some(handle) = state.settings.as_ref() {
+        if handle.is_open() {
+            let model = settings_map::to_model(&current_config, autostart_enabled);
+            handle.update(model);
+            log_line(state, "settings refreshed");
+            return;
+        }
+        state.settings = None;
+    }
+    let config_path = runtime.config_path().to_path_buf();
+    let model = settings_map::to_model(&current_config, autostart_enabled);
+    let flag = Arc::new(AtomicBool::new(false));
+    let flag_for_save = Arc::clone(&flag);
+    let base = current_config;
+    let exe_path = std::env::current_exe().ok();
+    let callback: SaveCallback = Box::new(move |edited: SettingsModel| {
+        match settings_map::apply_save(
+            &config_path,
+            &base,
+            &edited,
+            autostart_enabled,
+            exe_path.as_deref(),
+        ) {
+            Ok(_) => {
+                flag_for_save.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(message) => Err(message),
+        }
+    });
+    match SettingsWindow::show(model, callback) {
+        Ok(handle) => {
+            state.settings = Some(handle);
+            state.settings_flag = flag;
+            log_line(state, "settings opened");
+        }
+        Err(_) => log_line(state, "settings open failed"),
+    }
+}
+
+/// Drains Settings window state on each tick: drops a closed handle and
+/// reloads the config after a successful save from the window. Never pushes
+/// the model back into an open Settings window, so a draft is not clobbered.
+fn poll_settings(state: &mut AppState) {
+    if let Some(handle) = state.settings.as_ref()
+        && !handle.is_open()
+    {
+        state.settings = None;
+        log_line(state, "settings closed");
+    }
+    if !state.settings_flag.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let result = match state.runtime.as_mut() {
+        Some(runtime) => runtime.reload_config().map_err(|err| err.log_summary()),
+        None => Err("no runtime".to_owned()),
+    };
+    match result {
+        Ok(()) => {
+            log_line(state, "config reloaded (settings saved)");
+            refresh_today(state, Instant::now());
+        }
+        Err(summary) => {
+            log_line(state, &format!("config reload failed: {summary}"));
+            if let Some(tray) = state.tray.as_mut() {
+                tray.show_balloon("StillOnTask", "Config error — keeping previous rules");
+            }
+        }
+    }
+}
+
+/// Pushes the live config into the open Settings window after an external
+/// reload, or drops the handle once it has closed.
+fn sync_open_settings(state: &mut AppState) {
+    let Some(handle) = state.settings.as_ref() else {
+        return;
+    };
+    if !handle.is_open() {
+        state.settings = None;
+        return;
+    }
+    let Some(runtime) = state.runtime.as_ref() else {
+        return;
+    };
+    let autostart_enabled = autostart::is_autostart_enabled().unwrap_or(false);
+    let model = settings_map::to_model(runtime.engine().config(), autostart_enabled);
+    if handle.update(model) {
+        log_line(state, "settings refreshed");
+    }
+}
+
 fn reload_config(state: &mut AppState) {
     let Some(runtime) = state.runtime.as_mut() else {
         return;
@@ -1255,7 +1365,9 @@ fn reload_config(state: &mut AppState) {
         ),
     };
     log_line(state, &line);
-    if !ok && let Some(tray) = state.tray.as_mut() {
+    if ok {
+        sync_open_settings(state);
+    } else if let Some(tray) = state.tray.as_mut() {
         tray.show_balloon("StillOnTask", "Config error — keeping previous rules");
     }
     refresh_today(state, Instant::now());

@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::observation::{normalize_domain, normalize_exe};
@@ -147,6 +147,66 @@ impl Config {
         Self::compile(raw)
     }
 
+    /// Serializes this configuration as canonical schema-1 TOML.
+    ///
+    /// The output starts with a generated header comment, uses the same wire
+    /// shapes as [`Config::from_toml_str`] (weekdays as `"mon"`..`"sun"`,
+    /// inline `target` tables, `[groups.<name>]`, `[[rules]]`), contains only
+    /// integers and strings (no floats), and is deterministic: equal
+    /// configurations produce identical text. Parsing the result with
+    /// [`Config::from_toml_str`] yields an equal `Config`.
+    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
+        let prefix = ConfigPrefix {
+            schema: self.schema,
+            app: AppWire {
+                reset_hour: self.app.reset_hour,
+                idle_threshold_sec: self.app.idle_threshold_sec,
+                level: self.app.level,
+                quiet_hours: self.app.quiet_hours.map(|quiet| QuietHoursWire {
+                    start: format_hhmm(quiet.start_min),
+                    end: format_hhmm(quiet.end_min),
+                    max_level: quiet.max_level,
+                }),
+            },
+            groups: self
+                .groups
+                .iter()
+                .map(|(name, group)| {
+                    (
+                        name.as_str(),
+                        GroupWire {
+                            domains: &group.domains,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let prefix = toml::to_string_pretty(&prefix)?;
+
+        let mut out = String::from(CONFIG_HEADER);
+        out.push_str("\n\n");
+        out.push_str(prefix.trim_end());
+        out.push('\n');
+
+        // Rules are written directly so `target` stays an inline table (the
+        // serde TOML writer would otherwise emit a `[rules.target]` sub-table).
+        for rule in &self.rules {
+            out.push_str("\n[[rules]]\n");
+            out.push_str(&format!("id = {}\n", toml_string_value(&rule.id)));
+            out.push_str(&format!("target = {}\n", target_inline(&rule.target)));
+            out.push_str(&format!("daily_limit_sec = {}\n", rule.daily_limit_sec));
+            out.push_str(&format!("weekdays = {}\n", weekdays_array(rule.weekdays)));
+            out.push_str(&format!("level = {}\n", rule.level));
+            out.push_str(&format!("ceiling = {}\n", rule.ceiling));
+            out.push_str(&format!(
+                "escalate_on_reopen = {}\n",
+                rule.escalate_on_reopen
+            ));
+            out.push_str(&format!("enabled = {}\n", rule.enabled));
+        }
+        Ok(out)
+    }
+
     fn compile(raw: RawConfig) -> Result<Self, ConfigError> {
         if raw.schema != i64::from(CONFIG_SCHEMA) {
             return Err(ConfigError::UnsupportedSchema { found: raw.schema });
@@ -185,6 +245,9 @@ pub enum ConfigError {
     /// TOML syntax, type, missing-field or unknown-field error.
     #[error("invalid TOML: {0}")]
     Toml(#[from] toml::de::Error),
+    /// TOML serialization error.
+    #[error("could not serialize config: {0}")]
+    Serialize(#[from] toml::ser::Error),
     /// `schema` was present but not [`CONFIG_SCHEMA`].
     #[error("unsupported config schema {found}; expected {CONFIG_SCHEMA}")]
     UnsupportedSchema {
@@ -473,6 +536,89 @@ fn valid_domain(domain: &str) -> bool {
 
 fn valid_exe(exe: &str) -> bool {
     !exe.is_empty() && exe != ".exe" && !exe.chars().any(|c| c.is_control())
+}
+
+/// Generated header comment at the top of serialized config files.
+const CONFIG_HEADER: &str = "# StillOnTask config (schema 1) — rewritten by the Settings window; hand edits are kept until the next GUI save.";
+
+/// Formats minutes since midnight as `HH:MM`.
+fn format_hhmm(minute_of_day: u16) -> String {
+    let minute = minute_of_day % 1440;
+    format!("{:02}:{:02}", minute / 60, minute % 60)
+}
+
+/// Encodes a string as a TOML value using the TOML writer's quoting rules.
+fn toml_string_value(value: &str) -> String {
+    toml::Value::String(value.to_owned()).to_string()
+}
+
+/// Formats one rule target as an inline TOML table.
+fn target_inline(target: &Target) -> String {
+    match target {
+        Target::App { exe } => format!("{{ kind = \"app\", exe = {} }}", toml_string_value(exe)),
+        Target::Site { domain } => format!(
+            "{{ kind = \"site\", domain = {} }}",
+            toml_string_value(domain)
+        ),
+        Target::Group { name } => {
+            format!("{{ kind = \"group\", name = {} }}", toml_string_value(name))
+        }
+    }
+}
+
+/// Formats a weekday set as the explicit `["mon", …]` TOML list.
+fn weekdays_array(weekdays: Weekdays) -> String {
+    let names: Vec<&str> = weekdays.days().map(weekday_wire_name).collect();
+    format!(
+        "[{}]",
+        names
+            .iter()
+            .map(|name| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn weekday_wire_name(day: Weekday) -> &'static str {
+    match day {
+        Weekday::Mon => "mon",
+        Weekday::Tue => "tue",
+        Weekday::Wed => "wed",
+        Weekday::Thu => "thu",
+        Weekday::Fri => "fri",
+        Weekday::Sat => "sat",
+        Weekday::Sun => "sun",
+    }
+}
+
+/// Serde view of the root/`[app]`/`[groups.*]` parts of a config document.
+#[derive(Serialize)]
+struct ConfigPrefix<'a> {
+    schema: u32,
+    app: AppWire,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    groups: BTreeMap<&'a str, GroupWire<'a>>,
+}
+
+#[derive(Serialize)]
+struct AppWire {
+    reset_hour: u8,
+    idle_threshold_sec: u32,
+    level: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quiet_hours: Option<QuietHoursWire>,
+}
+
+#[derive(Serialize)]
+struct QuietHoursWire {
+    start: String,
+    end: String,
+    max_level: u8,
+}
+
+#[derive(Serialize)]
+struct GroupWire<'a> {
+    domains: &'a [String],
 }
 
 fn default_true() -> bool {

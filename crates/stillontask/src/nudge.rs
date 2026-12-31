@@ -20,6 +20,8 @@ pub const BTN_DONE: &str = "done";
 
 /// How long a nudge card stays up before it auto-dismisses.
 pub const CARD_AUTO_DISMISS_MS: u32 = 30_000;
+/// How long a compact notification bar stays up before it auto-dismisses.
+pub const NOTIFICATION_BAR_AUTO_DISMISS_MS: u32 = 7_000;
 /// Longest title or body accepted by [`card_content`].
 pub const MAX_CARD_TEXT_CHARS: usize = 160;
 /// How long an effect deferred by an unsafe gate stays deliverable.
@@ -94,18 +96,18 @@ pub fn trigger_code(trigger: Trigger) -> &'static str {
 pub enum DeliveryChannel {
     /// No-activate nudge card with the standard action buttons.
     Card,
-    /// Generic tray balloon without target names or action buttons.
-    GenericNotification,
+    /// Compact no-button notification bar without target names.
+    NotificationBar,
 }
 
 /// Maps an engine trigger to its delivery channel.
 ///
 /// Pre-limit warnings (`Warning80`, `FiveMinLeft`) are informational and use
-/// the generic notification channel (no target names, no buttons). Boundary
-/// and check-in triggers open the no-activate card.
+/// the compact notification bar channel (no target names, no buttons).
+/// Boundary and check-in triggers open the no-activate card.
 pub fn delivery_channel(trigger: Trigger) -> DeliveryChannel {
     match trigger {
-        Trigger::Warning80 | Trigger::FiveMinLeft => DeliveryChannel::GenericNotification,
+        Trigger::Warning80 | Trigger::FiveMinLeft => DeliveryChannel::NotificationBar,
         Trigger::LimitReached
         | Trigger::ThirdOpenIn10Min
         | Trigger::ReopenAfterLimit
@@ -126,17 +128,11 @@ pub const GENERIC_NOTIFICATION_TITLE: &str = "StillOnTask";
 /// Copies `trigger` to its generic notification content, or `None` for
 /// triggers delivered on the card channel.
 ///
-/// The text never contains the rule id, app or site name: notification text can
-/// persist in Notification Center or show on a lock screen, so a warning must
-/// not reveal what the user was doing.
-///
-/// Channel choice: the alpha delivers these notifications through the existing
-/// tray balloon (`TrayIcon::show_balloon` -> `Shell_NotifyIconW` with
-/// `NIF_INFO`, `NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME`). A real WinRT toast
-/// would require a Start Menu shortcut carrying an AUMID, HKCU COM
-/// registration and the `UI_Notifications` WinRT surface; the tray balloon
-/// needs none of that, adds no dependencies and keeps the slim-alpha binary
-/// lean. Tray is already the fallback + source of truth.
+/// The text never contains the rule id, app or site name: a warning must not
+/// reveal what the user was doing. The alpha delivers these warnings as a
+/// compact, no-button notification bar through [`notification_bar_spec`] on
+/// the existing card surface (no WinRT toast registration, no extra
+/// dependencies); the tray balloon remains only for status/error notices.
 pub fn generic_notification_content(trigger: Trigger) -> Option<NotificationContent> {
     let body = match trigger {
         Trigger::Warning80 => "A limit is almost up.",
@@ -146,6 +142,22 @@ pub fn generic_notification_content(trigger: Trigger) -> Option<NotificationCont
     Some(NotificationContent {
         title: GENERIC_NOTIFICATION_TITLE.to_owned(),
         body: body.to_owned(),
+    })
+}
+
+/// Builds the compact, no-button notification bar spec for a pre-limit
+/// warning trigger, or `None` for triggers delivered on the card channel.
+///
+/// The bar uses the same no-activate surface as nudge cards with no buttons,
+/// a target-free title/body, and a short 7-second auto-dismiss.
+pub fn notification_bar_spec(trigger: Trigger) -> Option<CardSpec> {
+    let content = generic_notification_content(trigger)?;
+    Some(CardSpec {
+        title: content.title,
+        body: content.body,
+        buttons: Vec::new(),
+        auto_dismiss_ms: Some(NOTIFICATION_BAR_AUTO_DISMISS_MS),
+        accent: None,
     })
 }
 
@@ -702,11 +714,11 @@ mod tests {
     }
 
     #[test]
-    fn delivery_channel_routes_pre_limit_warnings_to_generic_notifications() {
+    fn delivery_channel_routes_pre_limit_warnings_to_the_notification_bar() {
         for trigger in [Trigger::Warning80, Trigger::FiveMinLeft] {
             assert_eq!(
                 delivery_channel(trigger),
-                DeliveryChannel::GenericNotification,
+                DeliveryChannel::NotificationBar,
                 "{trigger:?}"
             );
         }
@@ -766,6 +778,29 @@ mod tests {
             assert!(content.body.chars().count() <= MAX_CARD_TEXT_CHARS);
             assert!(content.title.encode_utf16().count() <= 63);
             assert!(content.body.encode_utf16().count() <= 255);
+        }
+    }
+
+    #[test]
+    fn notification_bar_spec_is_compact_buttonless_and_target_free() {
+        for trigger in [Trigger::Warning80, Trigger::FiveMinLeft] {
+            let spec = notification_bar_spec(trigger).expect("notification bar");
+            let content = generic_notification_content(trigger).expect("content");
+            assert_eq!(spec.title, "StillOnTask");
+            assert_eq!(spec.body, content.body);
+            assert!(spec.buttons.is_empty());
+            assert_eq!(spec.auto_dismiss_ms, Some(NOTIFICATION_BAR_AUTO_DISMISS_MS));
+            assert_eq!(spec.auto_dismiss_ms, Some(7_000));
+            assert_eq!(spec.accent, None);
+            assert_eq!(spec.validate(), Ok(()));
+        }
+        for trigger in [
+            Trigger::LimitReached,
+            Trigger::ReopenAfterLimit,
+            Trigger::ThirdOpenIn10Min,
+            Trigger::NextDayRestart,
+        ] {
+            assert_eq!(notification_bar_spec(trigger), None, "{trigger:?}");
         }
     }
 

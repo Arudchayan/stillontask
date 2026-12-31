@@ -17,8 +17,8 @@
 | Area | Status (pre-alpha) |
 |---|---|
 | Foreground app tracking — out-of-context Win32 foreground hook + 1 Hz reconcile, UWP child resolution, idle (`GetLastInputInfo`), lock/suspend/session handling | Merged (`sot-platform-windows`, wired into the tray) |
-| Tray app + alpha runtime — tray menu (**Open Today**, **Pause 1h / Resume**, **Nudge me now**, **Stop for today**, **Reload config**, **Open config folder**, **Enable / Disable auto-start**, **Export data…**, **Delete all data…**, **Exit**), left-click opens Today, first-run hint, config reload, DPAPI-sealed engine snapshots, companion pipe ingest, generic tray notifications for pre-limit warnings, no-activate nudge cards with a deferral queue | Merged in `crates/stillontask`; unit/integration tests, real-host and real-browser smoke runs pass; clean-VM installer verification still pending |
-| TOML config (`schema = 1`) + deterministic rule engine — groups, sites, apps, daily limits, weekdays, quiet hours, escalation/ceiling, nudge triggers, caps, cooldowns, snapshots | Merged and tested (`sot-core`); loaded by the tray (invalid config falls back to built-in defaults and shows a tray balloon) |
+| Tray app + alpha runtime — tray menu (**Open Today**, **Settings…**, **Pause 1h / Resume**, **Nudge me now**, **Stop for today**, **Reload config**, **Open config folder**, **Enable / Disable auto-start**, **Export data…**, **Delete all data…**, **Exit**), left-click opens Today, first-run hint, config reload, DPAPI-sealed engine snapshots, companion pipe ingest, compact translucent notification bars for pre-limit warnings, no-activate nudge cards with a deferral queue | Merged in `crates/stillontask`; unit/integration tests, real-host and real-browser smoke runs pass; clean-VM installer verification still pending |
+| TOML config (`schema = 1`) + deterministic rule engine — groups, sites, apps, daily limits, weekdays, quiet hours, escalation/ceiling, nudge triggers, caps, cooldowns, snapshots; editable in the **Settings window** or in `config.toml` | Merged and tested (`sot-core`); Settings window writes canonical TOML (comments not preserved) and reloads live; invalid config falls back to built-in defaults |
 | Encrypted store — XChaCha20-Poly1305 AEAD records, random 256-bit key wrapped by Windows DPAPI, atomic writes with backup, key-loss detection and reset | Merged and tested (`sot-store`, DPAPI adapter); the tray saves snapshots under `%LOCALAPPDATA%\StillOnTask\data\` |
 | No-activate Win32/GDI nudge card (never steals focus) | Merged (`sot-surface-windows`) and wired into the tray for nudges and "Nudge me now" previews |
 | Companion extension — WXT/MV3, Chrome/Edge, permissions `storage`, `tabs`, `nativeMessaging` only; stable pinned extension ID via manifest `key`; reduces the active tab to a base domain locally | Merged, unit-tested, and verified end-to-end in Edge 159 and Chrome for Testing 151 (branded Chrome 159 requires manual unloaded-extension loading; see [`docs/design/11-browser-e2e.md`](docs/design/11-browser-e2e.md)) |
@@ -26,7 +26,9 @@
 | Opt-in auto-start — `HKCU\...\Run` value `StillOnTask` with `--autostart`, never enabled on its own | Platform library merged; tray menu toggle merged |
 | Nudge copy packs - built-in English L0-L2 copy (Quiet, Gentle, Coach) with rendering, rotation and linting | Merged (`sot-copy`); tray nudge cards render from it |
 | Today window | Merged (`sot-surface-windows`); wired to tray left-click and **Open Today**, updates each tick while open |
-| Plain-JSON export (**Export data…**), **Delete all data…** (store reset, rules kept), generic tray notifications for 80% / 5-minute warnings, meeting-app suppression (Zoom/Teams/Webex/WeCom), config idle threshold, per-monitor DPI | Merged in `crates/stillontask`; covered by unit tests |
+| **Settings window** — dark Win32/GDI config screen: sidebar (Rules · Schedule · General), rule cards with inline target editing, daily-limit steppers, weekday chips, Quiet/Gentle/Coach tone selector, escalation toggle, enable/delete, quiet-hours time steppers, day-reset hour, idle threshold, default tone, Start-with-Windows toggle; Save rewrites `config.toml` and reloads live; unsaved-changes guard | Merged (`sot-surface-windows::settings` + tray wiring); 94 surface tests, live tray smoke verified; ~2.36 MiB private WS with the window open |
+| **Notification bars & cards** — smaller translucent card (356 DIP wide, 232/255 alpha, `WS_EX_LAYERED`, still no-activate) and compact 316×64 DIP no-button notice bar; 80% / 5-minute warnings use the notice bar with target-free copy | Merged; no-focus check 29/29 passed at 100% and 125% DPI |
+| Plain-JSON export (**Export data…**), **Delete all data…** (store reset, rules kept), meeting-app suppression (Zoom/Teams/Webex/WeCom), config idle threshold, per-monitor DPI | Merged in `crates/stillontask`; covered by unit tests |
 | Onboarding wizard, TOML hot reload, CLI, Firefox companion, encrypted export, toast/COM activator, L3/L4 packs | Planned for later alpha/beta milestones |
 | Per-user NSIS installer, SHA-256 checksums, CI and release workflows | Scripts and workflows added (`packaging/`, `.github/workflows/`); latest installer-upgrade/uninstall-ownership edits are syntax-reviewed but not NSIS-compiled here, and clean-VM install/upgrade/uninstall verification is still pending |
 
@@ -41,7 +43,7 @@
 | `crates/sot-copy` | Built-in English nudge copy for Quiet/Gentle/Coach: render, rotate and lint pure library |
 | `crates/sot-bridge` | Native-messaging protocol v1 (framing, validation), per-user pipe name, Windows named-pipe transport |
 | `crates/sot-platform-windows` | Win32 adapters: foreground resolution, hook, idle, QUNS/fullscreen state, session/power, single instance, DPAPI, auto-start, own-process metrics |
-| `crates/sot-surface-windows` | Win32/GDI surfaces: no-activate nudge card and Today window |
+| `crates/sot-surface-windows` | Win32/GDI surfaces: compact translucent no-activate nudge card / notice bar, Today window and Settings window |
 | `crates/stillontask` | The tray app (`stillontask.exe`): tray icon, config/runtime, encrypted snapshots, nudge cards, companion pipe server |
 | `crates/stillontask-nm` | Native-messaging host (`stillontask-nm.exe`) launched by the browser |
 | `companion/` | StillOnTask Companion — WXT/TypeScript MV3 extension (Chrome/Edge) and host-registration/dev scripts |
@@ -76,7 +78,7 @@ cargo build --release -p stillontask -p stillontask-nm
 Release builds use the Windows GUI subsystem, so no console window appears. On first run the tray creates a default `%LOCALAPPDATA%\StillOnTask\config.toml` (30 min/day social, 45 min/day YouTube), loads it, opens the per-user companion pipe and starts tracking. **Left-click** the tray icon (or choose **Open Today**) for the Today window: current app/site and each rule's usage, progress and give-ins. Right-click the tray icon for:
 
 - **Open Today** - current activity and today's rule progress (closes with the window; reopens fresh).
-
+- **Settings…** — the config screen: **Rules** (add/edit/delete rules, targets, limits, weekdays, tone, escalation, enable), **Schedule** (quiet hours, day reset, idle threshold), **General** (Start with Windows, default tone, config path, groups). **Save** validates, rewrites `config.toml` canonically (comments are not preserved; hand edits remain until the next GUI save) and reloads the engine live.
 - **Pause 1h / Resume** — pauses monitoring and hides any visible card.
 - **Nudge me now** — shows a sample Gentle preview card on the real card surface without touching rule state.
 - **Stop for today** — ends nudges for the rest of the logical day.
@@ -87,7 +89,7 @@ Release builds use the Windows GUI subsystem, so no console window appears. On f
 - **Delete all data…** — after confirmation, resets the encrypted store and today's engine state (new key; `config.toml` rules are kept; `export.json` is not touched).
 - **Exit** — saves state and quits.
 
-The tooltip shows the current app and, when a fresh companion observation exists, the active base domain. **80% and 5-minute warnings** appear as generic tray notifications without target names ("A limit is almost up." / "Five minutes left on a limit."). Boundary and check-in nudges appear as no-activate Win32/GDI cards with **Back to it**, **5 more minutes** (hidden after the two-snooze daily cap) and **Done for today**; nudges deferred by fullscreen, presentation, DND, lock or a running meeting app (Zoom, Teams, Webex, WeCom) are queued for up to five minutes. Higher tone levels (Snarky/Savage) are not implemented yet.
+The tooltip shows the current app and, when a fresh companion observation exists, the active base domain. **80% and 5-minute warnings** appear as a compact translucent notice bar without target names ("A limit is almost up." / "Five minutes left on a limit."). Boundary and check-in nudges appear as compact translucent no-activate Win32/GDI cards (356 DIP wide, ~91% opaque) with **Back to it**, **5 more minutes** (hidden after the two-snooze daily cap) and **Done for today**; nudges deferred by fullscreen, presentation, DND, lock or a running meeting app (Zoom, Teams, Webex, WeCom) are queued for up to five minutes. Higher tone levels (Snarky/Savage) are not implemented yet.
 
 Useful flags (accepted by both debug and release builds):
 
@@ -232,7 +234,7 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for setup, commit style and the PR chec
 
 | Milestone | Scope |
 |---|---|
-| **Pre-alpha (now)** | Week-0 spikes and slim-alpha runtime merged (config, encrypted store, rule engine, nudge cards from `sot-copy`, generic tray notifications, verified multi-client companion pipe, auto-start toggle, Today window, export/delete data, audit fixes, unsigned installer scripts, CI). Real-browser E2E verified; clean-VM installer verification and parser fuzz targets pending |
+| **Pre-alpha (now)** | Week-0 spikes and slim-alpha runtime merged (config, encrypted store, rule engine, Settings window, compact translucent nudge cards + notice bars, verified multi-client companion pipe, auto-start toggle, Today window, export/delete data, audit fixes, unsigned installer scripts, CI). Real-browser E2E verified; clean-VM installer verification and parser fuzz targets pending |
 | **v0.1 slim alpha** | Tray app + TOML rules + encrypted store + L0–L2 nudges (no-activate card, generic warnings) + monitoring companion for Chrome/Edge + opt-in auto-start + unsigned per-user NSIS installer with SHA-256 checksums |
 | **v0.2 public beta** | Snarky (18+, opt-in), L4 Savage (18+, opt-in, bleeped profanity, animated card, capped 1/day and 3/week), richer dashboard, TOML hot reload, CLI, weekly report, Firefox companion, game/preset support, companion store listings |
 | **v1.0** | Free strict enforcement (Normal / Stubborn), profiles, themes and custom packs, accessibility and localization groundwork, launch |

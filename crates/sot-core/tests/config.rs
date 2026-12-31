@@ -858,3 +858,136 @@ fn target_matching_normalizes_both_sides() {
     assert!(!site.matches(&empty_obs, &groups));
     assert!(!group.matches(&empty_obs, &groups));
 }
+
+#[test]
+fn to_toml_string_roundtrips_default_and_example_configs() {
+    for config in [cfg("schema = 1"), cfg(EXAMPLE)] {
+        let text = config.to_toml_string().expect("serialize");
+        assert!(
+            text.starts_with(
+                "# StillOnTask config (schema 1) — rewritten by the Settings window; hand edits are kept until the next GUI save.\n\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(Config::from_toml_str(&text).expect("parse back"), config);
+        // Deterministic output.
+        assert_eq!(text, config.to_toml_string().expect("serialize again"));
+        // Integer-only numeric fields: no floats are emitted.
+        for line in text.lines() {
+            if let Some((key, value)) = line.split_once(" = ")
+                && matches!(
+                    key,
+                    "reset_hour"
+                        | "idle_threshold_sec"
+                        | "level"
+                        | "max_level"
+                        | "daily_limit_sec"
+                        | "ceiling"
+                )
+            {
+                value
+                    .parse::<i64>()
+                    .unwrap_or_else(|_| panic!("non-integer numeric value in {line:?}"));
+            }
+        }
+    }
+
+    let example = cfg(EXAMPLE).to_toml_string().expect("serialize");
+    assert!(example.contains("schema = 1\n"));
+    assert!(example.contains("[app]\nreset_hour = 4\nidle_threshold_sec = 60\nlevel = 1\n"));
+    assert!(
+        example.contains("[app.quiet_hours]\nstart = \"22:30\"\nend = \"07:00\"\nmax_level = 1\n")
+    );
+    assert!(example.contains("[groups.social]\ndomains = [\n"));
+    for domain in [
+        "\"x.com\"",
+        "\"twitter.com\"",
+        "\"reddit.com\"",
+        "\"instagram.com\"",
+    ] {
+        assert!(example.contains(domain), "{example}");
+    }
+    assert!(example.contains("target = { kind = \"group\", name = \"social\" }\n"));
+    assert!(example.contains("target = { kind = \"app\", exe = \"discord.exe\" }\n"));
+    assert!(
+        example.contains(
+            "weekdays = [\"mon\", \"tue\", \"wed\", \"thu\", \"fri\", \"sat\", \"sun\"]\n"
+        )
+    );
+}
+
+#[test]
+fn to_toml_string_omits_quiet_hours_when_none_and_keeps_all_target_kinds() {
+    let config = cfg(r#"
+        schema = 1
+        [app]
+        reset_hour = 0
+        idle_threshold_sec = 3600
+        level = 4
+        [groups.social]
+        domains = ["x.com"]
+        [[rules]]
+        id = "app_rule"
+        target = { kind = "app", exe = "discord.exe" }
+        daily_limit_sec = 61
+        weekdays = ["mon", "wed", "sun"]
+        level = 0
+        ceiling = 4
+        escalate_on_reopen = true
+        enabled = false
+        [[rules]]
+        id = "site_rule"
+        target = { kind = "site", domain = "youtube.com" }
+        daily_limit_sec = 60
+        level = 2
+        ceiling = 3
+        [[rules]]
+        id = "group_rule"
+        target = { kind = "group", name = "social" }
+        daily_limit_sec = 2700
+        enabled = false
+    "#);
+    let text = config.to_toml_string().expect("serialize");
+    assert!(!text.contains("quiet_hours"), "{text}");
+    assert!(text.contains("target = { kind = \"app\", exe = \"discord.exe\" }\n"));
+    assert!(text.contains("target = { kind = \"site\", domain = \"youtube.com\" }\n"));
+    assert!(text.contains("target = { kind = \"group\", name = \"social\" }\n"));
+    assert!(text.contains("weekdays = [\"mon\", \"wed\", \"sun\"]\n"));
+    assert!(text.contains("escalate_on_reopen = true\nenabled = false\n"));
+    assert_eq!(text.matches("[[rules]]").count(), 3);
+    assert_eq!(Config::from_toml_str(&text).expect("parse back"), config);
+}
+
+#[test]
+fn to_toml_string_handles_quiet_hours_after_midnight_and_escaped_names() {
+    let config = cfg(r#"
+        schema = 1
+        [app]
+        reset_hour = 5
+        [app.quiet_hours]
+        start = "9:05"
+        end = "23:59"
+        max_level = 0
+        [groups."team.alpha"]
+        domains = ["x.com"]
+        [[rules]]
+        id = "weird\"id"
+        target = { kind = "group", name = "team.alpha" }
+        daily_limit_sec = 120
+    "#);
+    let text = config.to_toml_string().expect("serialize");
+    assert!(
+        text.contains("start = \"09:05\"\nend = \"23:59\"\nmax_level = 0\n"),
+        "{text}"
+    );
+    assert_eq!(Config::from_toml_str(&text).expect("parse back"), config);
+}
+
+#[test]
+fn to_toml_string_without_rules_or_groups_stays_minimal() {
+    let config = cfg("schema = 1\n[app]\nlevel = 3\n");
+    let text = config.to_toml_string().expect("serialize");
+    assert!(!text.contains("[[rules]]"), "{text}");
+    assert!(!text.contains("[groups."), "{text}");
+    assert_eq!(Config::from_toml_str(&text).expect("parse back"), config);
+}

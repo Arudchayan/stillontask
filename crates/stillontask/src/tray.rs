@@ -39,6 +39,8 @@ pub const MENU_TODAY: u32 = 8;
 pub const MENU_EXPORT_DATA: u32 = 9;
 /// Tray menu command: delete all usage history and encryption keys.
 pub const MENU_DELETE_DATA: u32 = 10;
+/// Tray menu command: open the Settings window.
+pub const MENU_SETTINGS: u32 = 11;
 /// `NOTIFYICONDATAW::szTip` holds 128 UTF-16 units including the terminator.
 const TIP_MAX_UNITS: usize = 127;
 /// `NOTIFYICONDATAW::szInfoTitle` holds 64 UTF-16 units including the terminator.
@@ -305,6 +307,7 @@ impl TrayIcon {
         // strings; TrackPopupMenu runs the modal menu loop on this UI thread.
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, MENU_TODAY as usize, w!("Open Today"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS as usize, w!("Settings…"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_PAUSE as usize, pause_label);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_NUDGE_NOW as usize, w!("Nudge me now"));

@@ -1,10 +1,11 @@
 //! Win32 no-activate card: window creation, message loop, painting, interaction.
 //!
 //! Every card owns a dedicated GUI thread that creates a `WS_POPUP` window with
-//! `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`, shows it through
-//! `SetWindowPos(SWP_NOACTIVATE | SWP_SHOWWINDOW)` and runs its own message loop.
-//! Nothing in this module calls `SetForegroundWindow`, `SetFocus`, `ShowWindow`
-//! or `FlashWindowEx`, so the foreground window never changes.
+//! `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED`, sets
+//! a uniform window alpha of [`CARD_ALPHA`] / 255, shows it through
+//! `SetWindowPos(SWP_NOACTIVATE | SWP_SHOWWINDOW)` and runs its own message
+//! loop. Nothing in this module calls `SetForegroundWindow`, `SetFocus`,
+//! `ShowWindow` or `FlashWindowEx`, so the foreground window never changes.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -37,18 +38,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HCURSOR, HICON,
-    HWND_TOPMOST, IDC_ARROW, IsWindow, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    HWND_TOPMOST, IDC_ARROW, IsWindow, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, TranslateMessage, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
+    WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
 use crate::layout::{
-    self, BASE_WIDTH_DIP, Interaction, Layout, Rect, TextLine, progress_fraction,
-    unpack_mouse_lparam,
+    self, Interaction, Layout, Rect, TextLine, progress_fraction, unpack_mouse_lparam,
 };
 use crate::spec::{CardEvent, CardSpec, Color, DEFAULT_ACCENT, Placement, SurfaceError};
 
@@ -63,13 +64,19 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_DISMISS: usize = 1;
 const TIMER_PROGRESS: usize = 2;
 const PROGRESS_TICK_MS: u32 = 200;
-const INITIAL_HEIGHT_PX: i32 = 280;
+const INITIAL_HEIGHT_PX: i32 = 140;
+
+/// Window alpha (0..=255) applied through `SetLayeredWindowAttributes` with
+/// `LWA_ALPHA`: ~91% opaque, so the bar is subtly see-through while text
+/// rendered into the double-buffered GDI surface stays crisp.
+pub const CARD_ALPHA: u8 = 232;
 
 // Dark, calm palette.
 const CARD_BG: Color = Color::rgb(0x11, 0x11, 0x13);
-const CARD_BORDER: Color = Color::rgb(0x2E, 0x2E, 0x34);
+const CARD_BORDER: Color = Color::rgb(0x33, 0x33, 0x3B);
 const TITLE_FG: Color = Color::rgb(0xF4, 0xF4, 0xF6);
-const BODY_FG: Color = Color::rgb(0xB8, 0xB8, 0xC0);
+const EYEBROW_FG: Color = Color::rgb(0xA6, 0xA6, 0xB2);
+const BODY_FG: Color = Color::rgb(0xC2, 0xC2, 0xCA);
 const PRIMARY_FG: Color = Color::rgb(0x0B, 0x0B, 0x0D);
 const SECONDARY_BG: Color = Color::rgb(0x1E, 0x1E, 0x22);
 const SECONDARY_BG_HOVER: Color = Color::rgb(0x2A, 0x2A, 0x30);
@@ -426,7 +433,7 @@ fn gui_thread(
 
         let class_name = wide(CLASS_NAME);
         let title = wide(WINDOW_TITLE);
-        let ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED;
         // Created hidden on the target monitor's work area so GetDpiForWindow
         // reports that monitor's DPI even on mixed-DPI setups.
         let hwnd = match CreateWindowExW(
@@ -452,6 +459,9 @@ fn gui_thread(
                 return;
             }
         };
+        // Translucent layered window: uniform alpha over the whole rounded card.
+        // Failure is non-fatal; the card then shows fully opaque.
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), CARD_ALPHA, LWA_ALPHA);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
         let dpi = GetDpiForWindow(hwnd);
@@ -500,7 +510,7 @@ unsafe fn apply_geometry(hwnd: HWND, state_ptr: *mut WindowState) {
     unsafe {
         let state = &mut *state_ptr;
         let scale = state.dpi as f32 / 96.0;
-        let ideal = Layout::compute(&state.spec, layout::px(BASE_WIDTH_DIP, scale), scale);
+        let ideal = Layout::ideal(&state.spec, scale);
         let margin = layout::margin_px(scale);
         let avail_w = (state.work.width() - 2 * margin).max(1);
         let avail_h = (state.work.height() - 2 * margin).max(1);
@@ -730,7 +740,10 @@ unsafe fn paint(hdc: HDC, state: &WindowState) {
         let button_font = create_font(layout.button_font_px, FW_NORMAL.0 as i32, &face);
         let button_font_bold = create_font(layout.button_font_px, FW_SEMIBOLD.0 as i32, &face);
 
-        draw_lines(mem_dc, title_font, &layout.title_lines, TITLE_FG);
+        // Notice bars paint the title as a muted eyebrow; regular cards use it
+        // as the primary title. Both are semibold in the same font slot.
+        let title_color = if layout.notice { EYEBROW_FG } else { TITLE_FG };
+        draw_lines(mem_dc, title_font, &layout.title_lines, title_color);
 
         // Body: same single-line drawing path, stacked line boxes.
         draw_lines(mem_dc, body_font, &layout.body_lines, BODY_FG);

@@ -8,27 +8,41 @@
 
 use crate::spec::{CardSpec, Placement};
 
-/// Base card width in DIP (design width at 100% scale).
-pub const BASE_WIDTH_DIP: i32 = 440;
+/// Base width of a standard (button-carrying) card in DIP (design width at 100%).
+pub const BASE_WIDTH_DIP: i32 = 356;
+/// Width of a zero-button notification bar in DIP.
+pub const NOTICE_WIDTH_DIP: i32 = 316;
 /// Smallest width a layout will shrink to.
-pub const MIN_WIDTH_DIP: i32 = 360;
-pub const PADDING_DIP: i32 = 20;
-pub const TITLE_SIZE_DIP: i32 = 18;
-pub const BODY_SIZE_DIP: i32 = 14;
-pub const BUTTON_SIZE_DIP: i32 = 13;
-pub const TITLE_LINE_PERCENT: i32 = 130;
-pub const BODY_LINE_PERCENT: i32 = 142;
-pub const TITLE_BODY_GAP_DIP: i32 = 8;
-pub const BODY_BUTTONS_GAP_DIP: i32 = 16;
-pub const BUTTON_HEIGHT_DIP: i32 = 34;
-pub const BUTTON_MIN_WIDTH_DIP: i32 = 72;
-pub const BUTTON_PAD_X_DIP: i32 = 14;
-pub const BUTTON_GAP_DIP: i32 = 8;
-pub const BUTTON_ROW_GAP_DIP: i32 = 8;
+pub const MIN_WIDTH_DIP: i32 = 300;
+pub const PADDING_DIP: i32 = 14;
+/// Vertical padding of the compact zero-button notification bar.
+pub const NOTICE_PADDING_Y_DIP: i32 = 14;
+/// Minimum height of the compact notification bar.
+pub const NOTICE_MIN_HEIGHT_DIP: i32 = 54;
+/// Font size of the muted eyebrow line in notification-bar mode.
+pub const NOTICE_EYEBROW_SIZE_DIP: i32 = 11;
+/// Line height (percent of font size) of the eyebrow; tighter than card titles
+/// so the notice bar stays within 64 DIP at fractional DPI scales.
+pub const NOTICE_EYEBROW_LINE_PERCENT: i32 = 125;
+pub const NOTICE_GAP_DIP: i32 = 2;
+/// Inset of the notification bar's progress line from the card's bottom edge.
+pub const NOTICE_PROGRESS_INSET_DIP: i32 = 6;
+pub const TITLE_SIZE_DIP: i32 = 13;
+pub const BODY_SIZE_DIP: i32 = 13;
+pub const BUTTON_SIZE_DIP: i32 = 12;
+pub const TITLE_LINE_PERCENT: i32 = 132;
+pub const BODY_LINE_PERCENT: i32 = 140;
+pub const TITLE_BODY_GAP_DIP: i32 = 5;
+pub const BODY_BUTTONS_GAP_DIP: i32 = 12;
+pub const BUTTON_HEIGHT_DIP: i32 = 29;
+pub const BUTTON_MIN_WIDTH_DIP: i32 = 64;
+pub const BUTTON_PAD_X_DIP: i32 = 10;
+pub const BUTTON_GAP_DIP: i32 = 6;
+pub const BUTTON_ROW_GAP_DIP: i32 = 7;
 pub const BUTTON_RADIUS_DIP: i32 = 8;
-pub const PROGRESS_HEIGHT_DIP: i32 = 3;
-pub const PROGRESS_GAP_DIP: i32 = 12;
-pub const CORNER_RADIUS_DIP: i32 = 12;
+pub const PROGRESS_HEIGHT_DIP: i32 = 2;
+pub const PROGRESS_GAP_DIP: i32 = 10;
+pub const CORNER_RADIUS_DIP: i32 = 11;
 pub const BORDER_WIDTH_DIP: i32 = 1;
 /// Inset from the monitor work-area edges, in DIP.
 pub const MARGIN_DIP: i32 = 24;
@@ -36,7 +50,14 @@ pub const MARGIN_DIP: i32 = 24;
 /// Maximum wrapped title lines before ellipsis.
 pub const MAX_TITLE_LINES: usize = 2;
 /// Maximum wrapped body lines before ellipsis.
-pub const MAX_BODY_LINES: usize = 6;
+pub const MAX_BODY_LINES: usize = 3;
+/// Maximum lines of the muted eyebrow in notification-bar mode.
+pub const MAX_NOTICE_TITLE_LINES: usize = 1;
+/// Maximum body lines in notification-bar mode.
+pub const MAX_NOTICE_BODY_LINES: usize = 2;
+
+/// Eyebrow text used when a notification bar has neither title nor body.
+pub const NOTICE_BRAND_LABEL: &str = "StillOnTask";
 
 /// Pixel rectangle in card-local (or work-area) coordinates.
 /// `right` and `bottom` are exclusive for [`Rect::contains`].
@@ -96,12 +117,15 @@ pub struct Layout {
     pub width: i32,
     pub height: i32,
     pub scale: f32,
+    /// `true` for the compact zero-button notification bar.
+    pub notice: bool,
     pub radius_px: i32,
     pub border_px: i32,
     pub button_radius_px: i32,
     pub title_font_px: i32,
     pub body_font_px: i32,
     pub button_font_px: i32,
+    /// Title lines (standard card) or the muted eyebrow line (notice bar).
     pub title_lines: Vec<TextLine>,
     pub body_lines: Vec<TextLine>,
     pub buttons: Vec<ButtonLayout>,
@@ -283,19 +307,26 @@ pub fn wrap_text(
 impl Layout {
     /// Lay out a card at `width_px` physical pixels and DPI `scale`.
     ///
-    /// The width is clamped up to [`MIN_WIDTH_DIP`] scaled; height is always
-    /// computed from the content.
+    /// A spec without buttons is laid out as a compact notification bar: the
+    /// title becomes a small muted eyebrow (one line, omitted when empty unless
+    /// the whole spec is empty), the body is capped at two lines and there is
+    /// no button row. The width is clamped up to [`MIN_WIDTH_DIP`] scaled;
+    /// height is always computed from the content.
     pub fn compute(spec: &CardSpec, width_px: i32, scale: f32) -> Layout {
         let scale = sanitize_scale(scale);
         let pad = px(PADDING_DIP, scale);
         let width = width_px.max(px(MIN_WIDTH_DIP, scale));
         let inner_w = (width - 2 * pad).max(1);
+        let body_font_px = px(BODY_SIZE_DIP, scale).max(1);
+        let body_lh = line_height_px(body_font_px, BODY_LINE_PERCENT);
+
+        if spec.buttons.is_empty() {
+            return compute_notice(spec, width, inner_w, pad, scale, body_font_px, body_lh);
+        }
 
         let title_font_px = px(TITLE_SIZE_DIP, scale).max(1);
-        let body_font_px = px(BODY_SIZE_DIP, scale).max(1);
         let button_font_px = px(BUTTON_SIZE_DIP, scale).max(1);
         let title_lh = line_height_px(title_font_px, TITLE_LINE_PERCENT);
-        let body_lh = line_height_px(body_font_px, BODY_LINE_PERCENT);
 
         let mut y = pad;
         let mut title_lines = Vec::new();
@@ -328,54 +359,52 @@ impl Layout {
         let button_pad_x = px(BUTTON_PAD_X_DIP, scale);
         let button_min_w = px(BUTTON_MIN_WIDTH_DIP, scale).min(inner_w);
         let mut buttons = Vec::new();
-        if !spec.buttons.is_empty() {
-            if y > pad {
-                y += px(BODY_BUTTONS_GAP_DIP, scale);
+        if y > pad {
+            y += px(BODY_BUTTONS_GAP_DIP, scale);
+        }
+        let widths: Vec<i32> = spec
+            .buttons
+            .iter()
+            .map(|b| {
+                (text_width_px(&b.label, button_font_px, b.primary) + 2 * button_pad_x)
+                    .max(button_min_w)
+                    .min(inner_w)
+            })
+            .collect();
+        // Greedy row packing in button order; rows are right-aligned so the
+        // last button (typically the primary action) sits at the right edge.
+        let mut rows: Vec<Vec<usize>> = Vec::new();
+        let mut row: Vec<usize> = Vec::new();
+        let mut row_w = 0_i32;
+        for (i, w) in widths.iter().enumerate() {
+            let extra = if row.is_empty() { *w } else { button_gap + *w };
+            if !row.is_empty() && row_w + extra > inner_w {
+                rows.push(std::mem::take(&mut row));
+                row_w = 0;
             }
-            let widths: Vec<i32> = spec
-                .buttons
-                .iter()
-                .map(|b| {
-                    (text_width_px(&b.label, button_font_px, b.primary) + 2 * button_pad_x)
-                        .max(button_min_w)
-                        .min(inner_w)
-                })
-                .collect();
-            // Greedy row packing in button order; rows are right-aligned so the
-            // last button (typically the primary action) sits at the right edge.
-            let mut rows: Vec<Vec<usize>> = Vec::new();
-            let mut row: Vec<usize> = Vec::new();
-            let mut row_w = 0_i32;
-            for (i, w) in widths.iter().enumerate() {
-                let extra = if row.is_empty() { *w } else { button_gap + *w };
-                if !row.is_empty() && row_w + extra > inner_w {
-                    rows.push(std::mem::take(&mut row));
-                    row_w = 0;
-                }
-                row_w += if row.is_empty() { *w } else { button_gap + *w };
-                row.push(i);
+            row_w += if row.is_empty() { *w } else { button_gap + *w };
+            row.push(i);
+        }
+        if !row.is_empty() {
+            rows.push(row);
+        }
+        let last_row = rows.len().saturating_sub(1);
+        for (r, row) in rows.iter().enumerate() {
+            let total: i32 = row.iter().map(|&i| widths[i]).sum::<i32>()
+                + button_gap * (row.len() as i32 - 1).max(0);
+            let mut x = pad + (inner_w - total).max(0);
+            for &i in row {
+                let w = widths[i];
+                buttons.push(ButtonLayout {
+                    index: i,
+                    rect: Rect::new(x, y, x + w, y + button_h),
+                    font_px: button_font_px,
+                });
+                x += w + button_gap;
             }
-            if !row.is_empty() {
-                rows.push(row);
-            }
-            let last_row = rows.len().saturating_sub(1);
-            for (r, row) in rows.iter().enumerate() {
-                let total: i32 = row.iter().map(|&i| widths[i]).sum::<i32>()
-                    + button_gap * (row.len() as i32 - 1).max(0);
-                let mut x = pad + (inner_w - total).max(0);
-                for &i in row {
-                    let w = widths[i];
-                    buttons.push(ButtonLayout {
-                        index: i,
-                        rect: Rect::new(x, y, x + w, y + button_h),
-                        font_px: button_font_px,
-                    });
-                    x += w + button_gap;
-                }
-                y += button_h;
-                if r != last_row {
-                    y += button_row_gap;
-                }
+            y += button_h;
+            if r != last_row {
+                y += button_row_gap;
             }
         }
 
@@ -393,6 +422,7 @@ impl Layout {
             width,
             height: y + pad,
             scale,
+            notice: false,
             radius_px: px(CORNER_RADIUS_DIP, scale).max(0),
             border_px: px(BORDER_WIDTH_DIP, scale).max(1),
             button_radius_px: px(BUTTON_RADIUS_DIP, scale).max(0),
@@ -407,8 +437,16 @@ impl Layout {
     }
 
     /// Layout at the design width for `scale`, with height derived from content.
+    ///
+    /// Button-carrying specs use [`BASE_WIDTH_DIP`]; zero-button specs use the
+    /// narrower [`NOTICE_WIDTH_DIP`].
     pub fn ideal(spec: &CardSpec, scale: f32) -> Layout {
-        Layout::compute(spec, px(BASE_WIDTH_DIP, scale), scale)
+        let width_dip = if spec.buttons.is_empty() {
+            NOTICE_WIDTH_DIP
+        } else {
+            BASE_WIDTH_DIP
+        };
+        Layout::compute(spec, px(width_dip, scale), scale)
     }
 
     /// Clamp the height (for work areas shorter than the natural card).
@@ -423,6 +461,93 @@ impl Layout {
             .iter()
             .find(|b| b.rect.contains(x, y))
             .map(|b| b.index)
+    }
+}
+
+/// Layout of the compact zero-button notification bar: muted one-line eyebrow
+/// (from the title), up to two body lines, no button row, and a thin progress
+/// line tucked into the bottom padding so it never adds height.
+fn compute_notice(
+    spec: &CardSpec,
+    width: i32,
+    inner_w: i32,
+    pad: i32,
+    scale: f32,
+    body_font_px: i32,
+    body_lh: i32,
+) -> Layout {
+    let pad_y = px(NOTICE_PADDING_Y_DIP, scale);
+    let eyebrow_font_px = px(NOTICE_EYEBROW_SIZE_DIP, scale).max(1);
+    let eyebrow_lh = line_height_px(eyebrow_font_px, NOTICE_EYEBROW_LINE_PERCENT);
+    let mut y = pad_y;
+
+    let has_title = !spec.title.trim().is_empty();
+    let has_body = !spec.body.trim().is_empty();
+    let eyebrow_source = if !has_title && !has_body {
+        NOTICE_BRAND_LABEL
+    } else {
+        spec.title.as_str()
+    };
+    let mut title_lines = Vec::new();
+    for text in wrap_text(
+        eyebrow_source,
+        eyebrow_font_px,
+        inner_w,
+        true,
+        MAX_NOTICE_TITLE_LINES,
+    ) {
+        title_lines.push(TextLine {
+            text,
+            rect: Rect::new(pad, y, pad + inner_w, y + eyebrow_lh),
+        });
+        y += eyebrow_lh;
+    }
+
+    let mut body_lines = Vec::new();
+    let body_strings = wrap_text(
+        &spec.body,
+        body_font_px,
+        inner_w,
+        false,
+        MAX_NOTICE_BODY_LINES,
+    );
+    if !body_strings.is_empty() {
+        if !title_lines.is_empty() {
+            y += px(NOTICE_GAP_DIP, scale);
+        }
+        for text in body_strings {
+            body_lines.push(TextLine {
+                text,
+                rect: Rect::new(pad, y, pad + inner_w, y + body_lh),
+            });
+            y += body_lh;
+        }
+    }
+
+    let height = (y + pad_y).max(px(NOTICE_MIN_HEIGHT_DIP, scale));
+    let mut progress_bar = None;
+    if spec.auto_dismiss_ms.is_some() {
+        let bar_h = px(PROGRESS_HEIGHT_DIP, scale).max(1);
+        let inset = px(NOTICE_PROGRESS_INSET_DIP, scale);
+        let top = (height - inset - bar_h).max(0);
+        progress_bar = Some(Rect::new(pad, top, pad + inner_w, top + bar_h));
+    }
+
+    Layout {
+        width,
+        height,
+        scale,
+        notice: true,
+        radius_px: px(CORNER_RADIUS_DIP, scale).max(0),
+        border_px: px(BORDER_WIDTH_DIP, scale).max(1),
+        button_radius_px: px(BUTTON_RADIUS_DIP, scale).max(0),
+        title_font_px: eyebrow_font_px,
+        body_font_px,
+        button_font_px: px(BUTTON_SIZE_DIP, scale).max(1),
+        title_lines,
+        body_lines,
+        buttons: Vec::new(),
+        progress_bar,
     }
 }
 
@@ -686,35 +811,42 @@ mod tests {
     fn layout_at_100_percent() {
         let spec = sample_spec();
         let layout = Layout::ideal(&spec, 1.0);
-        assert_eq!(layout.width, 440);
-        assert_eq!(layout.title_font_px, 18);
-        assert_eq!(layout.body_font_px, 14);
-        assert_eq!(layout.button_font_px, 13);
-        assert_eq!(layout.radius_px, 12);
+        assert_eq!(layout.width, 356);
+        assert!(!layout.notice);
+        assert_eq!(layout.title_font_px, 13);
+        assert_eq!(layout.body_font_px, 13);
+        assert_eq!(layout.button_font_px, 12);
+        assert_eq!(layout.radius_px, 11);
         assert_eq!(layout.border_px, 1);
+        assert_eq!(layout.button_radius_px, 8);
         assert_eq!(layout.title_lines.len(), 1);
-        assert_eq!(layout.title_lines[0].rect, Rect::new(20, 20, 420, 44)); // 24px line
-        assert_eq!(layout.body_lines[0].rect.top, 52); // 44 + 8 gap
-        assert_eq!(layout.body_lines[0].rect.height(), 20); // ceil(14 * 1.42)
+        assert_eq!(layout.title_lines[0].rect, Rect::new(14, 14, 342, 32)); // 18px line
+        assert_eq!(layout.body_lines.len(), 1);
+        assert_eq!(layout.body_lines[0].rect.top, 37); // 32 + 5 gap
+        assert_eq!(layout.body_lines[0].rect.height(), 19); // ceil(13 * 1.40)
         assert!(layout.body_lines.len() <= MAX_BODY_LINES);
         assert_eq!(layout.buttons.len(), 2);
         assert_eq!(layout.buttons[0].index, 0);
         assert_eq!(layout.buttons[1].index, 1);
-        assert_eq!(layout.buttons[0].rect.height(), 34);
-        // Buttons share a row, are right-aligned and do not overlap.
+        assert_eq!(layout.buttons[0].rect.height(), 29);
+        // Buttons share a row, are right-aligned and do not overlap:
+        // "5 more minutes" (113 wide) then "Back to it" (88 wide, bold primary).
         assert_eq!(layout.buttons[0].rect.top, layout.buttons[1].rect.top);
+        assert_eq!(layout.buttons[0].rect, Rect::new(135, 68, 248, 97));
+        assert_eq!(layout.buttons[1].rect, Rect::new(254, 68, 342, 97));
         assert_eq!(
-            layout.buttons[0].rect.right + 8,
+            layout.buttons[0].rect.right + 6,
             layout.buttons[1].rect.left
         );
-        assert_eq!(layout.buttons[1].rect.right, 420);
-        assert!(layout.buttons[0].rect.width() >= 72);
-        // Card height = last row bottom + padding.
-        assert_eq!(layout.height, layout.buttons[0].rect.bottom + 20);
+        assert_eq!(layout.buttons[1].rect.right, 342);
+        assert!(layout.buttons[0].rect.width() >= 64);
+        // Card height = button row bottom + padding.
+        assert_eq!(layout.height, 97 + 14);
+        assert_eq!(layout.height, 111);
         assert!(layout.progress_bar.is_none());
         // Everything stays inside the card.
         for b in &layout.buttons {
-            assert!(b.rect.left >= 20 && b.rect.right <= 420);
+            assert!(b.rect.left >= 14 && b.rect.right <= 342);
         }
     }
 
@@ -725,27 +857,27 @@ mod tests {
         let l15 = Layout::ideal(&spec, 1.5);
         let l2 = Layout::ideal(&spec, 2.0);
 
-        assert_eq!((l1.width, l15.width, l2.width), (440, 660, 880));
+        assert_eq!((l1.width, l15.width, l2.width), (356, 534, 712));
         assert_eq!(
             (l1.title_font_px, l15.title_font_px, l2.title_font_px),
-            (18, 27, 36)
+            (13, 20, 26) // 19.5 -> 20
         );
         assert_eq!(
             (l1.body_font_px, l15.body_font_px, l2.body_font_px),
-            (14, 21, 28)
+            (13, 20, 26)
         );
         assert_eq!(
             (l1.button_font_px, l15.button_font_px, l2.button_font_px),
-            (13, 20, 26) // 19.5 -> 20, 26
+            (12, 18, 24)
         );
-        assert_eq!((l1.radius_px, l15.radius_px, l2.radius_px), (12, 18, 24));
+        assert_eq!((l1.radius_px, l15.radius_px, l2.radius_px), (11, 17, 22));
         assert_eq!(
             (
                 l1.title_lines[0].rect.left,
                 l15.title_lines[0].rect.left,
                 l2.title_lines[0].rect.left
             ),
-            (20, 30, 40)
+            (14, 21, 28)
         );
         assert_eq!(
             (
@@ -753,22 +885,21 @@ mod tests {
                 l15.buttons[0].rect.height(),
                 l2.buttons[0].rect.height()
             ),
-            (34, 51, 68)
+            (29, 44, 58)
         );
-        // Scaled buttons stay inside the scaled content column and keep gaps.
-        for (l, pad, gap) in [(&l15, 30, 12), (&l2, 40, 16)] {
+        // Scaled buttons stay on one row, inside the content column, and keep gaps.
+        for (l, pad, gap) in [(&l1, 14, 6), (&l15, 21, 9), (&l2, 28, 12)] {
             let inner_right = l.width - pad;
             assert_eq!(l.buttons[1].rect.right, inner_right);
             assert_eq!(l.buttons[0].rect.right + gap, l.buttons[1].rect.left);
+            assert_eq!(l.buttons[0].rect.top, l.buttons[1].rect.top);
             assert!(l.buttons[0].rect.left >= pad);
         }
-        // Height grows monotonically with scale. Per-line rounding makes it
-        // approximate: 142px at 100% -> 213px at 150% (exact 1.5x) -> 283px at
-        // 200% (47px title line vs. 24*2, 40px body line vs. 20*2).
-        assert_eq!(l1.height, 142);
+        // Height grows with scale: line rounding makes 150% / 200% not exact 1.5x / 2x.
+        assert_eq!(l1.height, 111);
+        assert_eq!(l15.height, 167);
+        assert_eq!(l2.height, 220);
         assert!(l1.height < l15.height && l15.height < l2.height);
-        assert_eq!(l15.height, 213);
-        assert_eq!(l2.height, 283);
     }
 
     #[test]
@@ -776,7 +907,7 @@ mod tests {
         let spec = CardSpec {
             title: "This title is deliberately long enough that it must wrap onto a second line and then stop with an ellipsis".to_string(),
             body: "word ".repeat(120),
-            buttons: vec![],
+            buttons: vec![button("ok", "OK", true)],
             auto_dismiss_ms: None,
             accent: None,
         };
@@ -784,13 +915,14 @@ mod tests {
         assert_eq!(layout.title_lines.len(), MAX_TITLE_LINES);
         assert!(layout.title_lines[1].text.ends_with('\u{2026}'));
         assert_eq!(layout.body_lines.len(), MAX_BODY_LINES);
+        assert_eq!(MAX_BODY_LINES, 3);
         assert!(
             layout.body_lines[MAX_BODY_LINES - 1]
                 .text
                 .ends_with('\u{2026}')
         );
         for line in layout.title_lines.iter().chain(&layout.body_lines) {
-            assert!(line.rect.left == 20 && line.rect.right == 420);
+            assert!(line.rect.left == 14 && line.rect.right == 342);
         }
         // Lines stack without gaps inside each block.
         assert_eq!(
@@ -823,10 +955,12 @@ mod tests {
                 .iter()
                 .all(|b| b.rect.top == layout.buttons[0].rect.top)
         );
-        assert_eq!(layout.buttons[2].rect.right, 420);
+        assert_eq!(layout.buttons[2].rect.right, 342);
         for pair in layout.buttons.windows(2) {
-            assert_eq!(pair[0].rect.right + 8, pair[1].rect.left);
+            assert_eq!(pair[0].rect.right + 6, pair[1].rect.left);
         }
+        // 78 + 6 + 113 + 6 + 121 = 324 <= 328 inner width: fits with 4px to spare.
+        assert_eq!(layout.buttons[0].rect.left, 14 + 328 - 324);
         // Long labels: wrap onto multiple rows, everything stays inside the card.
         let layout = Layout::ideal(
             &make([
@@ -837,10 +971,10 @@ mod tests {
             1.0,
         );
         assert!(layout.buttons[1].rect.top > layout.buttons[0].rect.top);
-        assert_eq!(layout.buttons[2].rect.right, 420);
+        assert_eq!(layout.buttons[2].rect.right, 342);
         for b in &layout.buttons {
-            assert!(b.rect.left >= 20 && b.rect.right <= 420);
-            assert!(b.rect.width() >= 72);
+            assert!(b.rect.left >= 14 && b.rect.right <= 342);
+            assert!(b.rect.width() >= 64);
         }
         for (i, a) in layout.buttons.iter().enumerate() {
             for b in &layout.buttons[i + 1..] {
@@ -862,37 +996,158 @@ mod tests {
         spec.auto_dismiss_ms = Some(20_000);
         let timed = Layout::ideal(&spec, 1.0);
         let bar = timed.progress_bar.expect("timed card has a progress bar");
-        assert_eq!(bar.left, 20);
-        assert_eq!(bar.right, 420);
-        assert_eq!(bar.height(), 3);
-        assert_eq!(bar.bottom + 20, timed.height);
-        assert_eq!(bar.top, timed.buttons[0].rect.bottom + 12);
+        assert_eq!(bar, Rect::new(14, 107, 342, 109));
+        assert_eq!(bar.height(), 2);
+        assert_eq!(bar.bottom + 14, timed.height);
+        assert_eq!(timed.height, 123);
+        assert_eq!(bar.top, timed.buttons[0].rect.bottom + 10);
 
         // 200% scale doubles the bar.
         let timed2 = Layout::ideal(&spec, 2.0);
         let bar2 = timed2.progress_bar.expect("timed card has a progress bar");
-        assert_eq!(bar2.height(), 6);
-        assert_eq!(bar2.left, 40);
-        assert_eq!(bar2.right, 840);
+        assert_eq!(bar2.height(), 4);
+        assert_eq!(bar2.left, 28);
+        assert_eq!(bar2.right, 712 - 28);
+        assert_eq!(timed2.height, 244);
     }
 
     #[test]
-    fn empty_spec_is_just_padding() {
+    fn empty_spec_renders_brand_notice_bar() {
         let layout = Layout::ideal(&CardSpec::default(), 1.0);
-        assert_eq!((layout.width, layout.height), (440, 40));
-        assert!(layout.title_lines.is_empty());
+        assert!(layout.notice);
+        assert_eq!((layout.width, layout.height), (NOTICE_WIDTH_DIP, 54));
+        assert_eq!(layout.title_lines.len(), 1);
+        assert_eq!(layout.title_lines[0].text, NOTICE_BRAND_LABEL);
         assert!(layout.body_lines.is_empty());
         assert!(layout.buttons.is_empty());
+        assert!(layout.progress_bar.is_none());
         assert!(layout.button_at(10, 10).is_none());
+    }
+
+    #[test]
+    fn notice_bar_is_compact_with_eyebrow_body_and_progress() {
+        let spec = CardSpec {
+            title: "Paused".to_string(),
+            body: "Nudges are paused until 15:00.".to_string(),
+            buttons: vec![],
+            auto_dismiss_ms: Some(4_000),
+            accent: None,
+        };
+        let layout = Layout::ideal(&spec, 1.0);
+        assert!(layout.notice);
+        assert_eq!(layout.width, 316); // 300..=330 DIP
+        assert!((52..=64).contains(&layout.height));
+        assert_eq!(layout.height, 63);
+        assert_eq!(layout.title_font_px, 11);
+        assert_eq!(layout.body_font_px, 13);
+        assert_eq!(layout.title_lines.len(), 1);
+        assert_eq!(layout.title_lines[0].text, "Paused");
+        assert_eq!(layout.title_lines[0].rect, Rect::new(14, 14, 302, 28));
+        assert_eq!(layout.body_lines.len(), 1);
+        assert_eq!(layout.body_lines[0].rect, Rect::new(14, 30, 302, 49));
+        assert!(layout.buttons.is_empty());
+        assert_eq!(layout.button_at(14, 14), None);
+        assert_eq!(layout.button_at(150, 32), None);
+        // Thin progress line sits inside the bottom padding and adds no height.
+        assert_eq!(layout.progress_bar, Some(Rect::new(14, 55, 302, 57)));
+        assert_eq!(layout.height, 63);
+
+        // Without a timer the bar is absent and the height is unchanged.
+        let untimed = Layout::ideal(
+            &CardSpec {
+                auto_dismiss_ms: None,
+                ..spec.clone()
+            },
+            1.0,
+        );
+        assert!(untimed.progress_bar.is_none());
+        assert_eq!(untimed.height, 63);
+
+        // Stays inside 300..=330 x 52..=64 DIP at every common DPI scale
+        // (including fractional 125% where rounding is tightest).
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let scaled = Layout::ideal(&spec, scale);
+            let w_dip = scaled.width as f32 / scale;
+            let h_dip = scaled.height as f32 / scale;
+            assert!((300.0..=330.0).contains(&w_dip), "{scale}: {w_dip}");
+            assert!((52.0..=64.0).contains(&h_dip), "{scale}: {h_dip}");
+            assert!(scaled.notice);
+        }
+    }
+
+    #[test]
+    fn notice_bar_variants_and_scaling() {
+        // Body only: no eyebrow, minimum height keeps the bar comfortably tall.
+        let body_only = CardSpec {
+            title: "   ".to_string(),
+            body: "Tracking is paused.".to_string(),
+            buttons: vec![],
+            auto_dismiss_ms: None,
+            accent: None,
+        };
+        let layout = Layout::ideal(&body_only, 1.0);
+        assert!(layout.notice);
+        assert!(layout.title_lines.is_empty());
+        assert_eq!(layout.body_lines.len(), 1);
+        assert_eq!(layout.body_lines[0].rect.top, 14);
+        assert_eq!(layout.height, NOTICE_MIN_HEIGHT_DIP);
+        assert_eq!(layout.height, 54);
+
+        // Long body is capped at two lines with an ellipsis.
+        let long = CardSpec {
+            title: "Heads up".to_string(),
+            body: "word ".repeat(80),
+            buttons: vec![],
+            auto_dismiss_ms: None,
+            accent: None,
+        };
+        let layout = Layout::ideal(&long, 1.0);
+        assert_eq!(layout.body_lines.len(), MAX_NOTICE_BODY_LINES);
+        assert_eq!(MAX_NOTICE_BODY_LINES, 2);
+        assert!(layout.body_lines[1].text.ends_with('\u{2026}'));
+        assert_eq!(layout.height, 14 + 14 + 2 + 19 + 19 + 14);
+        assert_eq!(layout.height, 82);
+        for line in layout.title_lines.iter().chain(&layout.body_lines) {
+            assert!(line.rect.left == 14 && line.rect.right == 302);
+        }
+
+        // Width is clamped to the minimum like regular cards.
+        let narrow = Layout::compute(&long, 50, 1.0);
+        assert_eq!(narrow.width, MIN_WIDTH_DIP);
+        assert_eq!(narrow.title_lines[0].rect.right, MIN_WIDTH_DIP - 14);
+
+        // 150% scale: 316 -> 474 px wide, every metric scaled.
+        let spec = CardSpec {
+            title: "Paused".to_string(),
+            body: "Nudges are paused until 15:00.".to_string(),
+            buttons: vec![],
+            auto_dismiss_ms: Some(4_000),
+            accent: None,
+        };
+        let hi = Layout::ideal(&spec, 1.5);
+        assert_eq!(hi.width, 474);
+        assert_eq!(hi.title_font_px, 17); // 16.5 -> 17
+        assert_eq!(hi.body_font_px, 20); // 19.5 -> 20
+        assert_eq!(hi.height, 21 + 22 + 3 + 28 + 21);
+        assert_eq!(hi.height, 95);
+        assert_eq!(hi.progress_bar, Some(Rect::new(21, 83, 453, 86)));
+        assert_eq!(hi.title_lines.len(), 1);
+        assert_eq!(hi.body_lines.len(), 1);
+
+        // A notification bar is smaller than a comparable two-button card.
+        let card = Layout::ideal(&sample_spec(), 1.0);
+        assert!(layout.width < card.width);
+        assert_eq!(card.buttons.len(), 2);
     }
 
     #[test]
     fn width_is_clamped_to_minimum() {
         let layout = Layout::compute(&sample_spec(), 100, 1.0);
         assert_eq!(layout.width, MIN_WIDTH_DIP);
+        assert_eq!(MIN_WIDTH_DIP, 300);
         let layout = Layout::compute(&sample_spec(), 600, 1.5);
         assert_eq!(layout.width, 600);
-        assert_eq!(layout.title_lines[0].rect.right, 600 - 30);
+        assert_eq!(layout.title_lines[0].rect.right, 600 - 21);
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! StillOnTask Win32/GDI surfaces: the no-activate nudge card (spike S4) and
-//! the alpha Today window. Pure Win32/GDI, no framework, no WebView.
+//! StillOnTask Win32/GDI surfaces: the translucent no-activate nudge card, the
+//! alpha Today window and the Settings config screen. Pure Win32/GDI, no
+//! framework, no WebView.
 //!
 //! # Today window
 //!
@@ -18,10 +19,21 @@
 //!   wrapping, button placement, hit-testing, hover/press/click transitions,
 //!   auto-dismiss progress and work-area placement. Every function here is
 //!   unit-tested without a window station.
-//! * [`CardHandle`] shows a dark, rounded card on its own dedicated GUI thread
-//!   (`WS_POPUP` + `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`),
-//!   paints with GDI into a memory DC, and never activates: no
-//!   `SetForegroundWindow`, `SetFocus`, `ShowWindow(SW_SHOW)` or `FlashWindowEx`.
+//! * [`CardHandle`] shows a compact, rounded, translucent card on its own
+//!   dedicated GUI thread (`WS_POPUP` + `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW |
+//!   WS_EX_TOPMOST | WS_EX_LAYERED`, alpha [`CARD_ALPHA`]), paints with GDI into
+//!   a memory DC, and never activates: no `SetForegroundWindow`, `SetFocus`,
+//!   `ShowWindow(SW_SHOW)` or `FlashWindowEx`. A spec with no buttons renders as
+//!   a compact notification bar (muted eyebrow, one or two body lines, no
+//!   button row).
+//!
+//! # Settings window
+//!
+//! [`SettingsWindow::show`] opens a resizable, dark-framed config screen on its
+//! own GUI thread and returns a [`SettingsHandle`] (`Send + Sync`). The window
+//! edits a draft [`SettingsModel`] (Rules, Schedule and General tabs), validates
+//! before saving and calls the [`SaveCallback`] on the GUI thread. Pure model
+//! helpers, hit-testing and layout live in [`settings_layout`].
 //!
 //! # Threading and message loop
 //!
@@ -62,15 +74,20 @@
 
 pub mod card;
 pub mod layout;
+pub mod settings;
+pub mod settings_layout;
 pub mod spec;
 pub mod today;
 pub mod today_layout;
 
-pub use card::{CardHandle, enable_per_monitor_dpi};
+pub use card::{CARD_ALPHA, CardHandle, enable_per_monitor_dpi};
 pub use layout::{
     BASE_WIDTH_DIP, ButtonLayout, Interaction, Layout, MAX_BODY_LINES, MAX_TITLE_LINES,
-    MIN_WIDTH_DIP, Rect, TextLine, is_expired, margin_px, pack_mouse_lparam, place,
-    progress_fraction, remaining_ms, unpack_mouse_lparam, wrap_text,
+    MIN_WIDTH_DIP, NOTICE_WIDTH_DIP, Rect, TextLine, is_expired, margin_px, pack_mouse_lparam,
+    place, progress_fraction, remaining_ms, unpack_mouse_lparam, wrap_text,
+};
+pub use settings::{
+    SaveCallback, SettingsHandle, SettingsModel, SettingsRule, SettingsTargetKind, SettingsWindow,
 };
 pub use spec::{
     CardButton, CardEvent, CardSpec, Color, DEFAULT_ACCENT, MAX_BUTTONS, Placement, SurfaceError,

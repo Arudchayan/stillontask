@@ -26,6 +26,7 @@ mod log;
 mod nudge;
 mod paths;
 mod runtime;
+mod settings_map;
 mod sid;
 mod tray;
 

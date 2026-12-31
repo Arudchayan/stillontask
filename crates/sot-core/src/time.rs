@@ -3,7 +3,7 @@
 //! `sot-core` never reads the system clock. The host converts its OS clock
 //! into [`Now`] values and the engine works only with what it is given.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Seconds in a civil day. Timezone and DST changes are the caller's concern.
 pub const SECS_PER_DAY: i64 = 86_400;
@@ -140,7 +140,7 @@ impl Now {
 }
 
 /// Day of week, Monday first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Weekday {
     /// Monday.
@@ -202,6 +202,28 @@ impl Weekdays {
     /// Returns true when no day is selected.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    /// Returns the seven-bit mask (bit 0 = Monday … bit 6 = Sunday).
+    pub const fn to_mask(self) -> u8 {
+        self.0
+    }
+
+    /// Builds a set from a seven-bit mask, or `None` when empty or above
+    /// `0x7f`.
+    pub const fn from_mask(mask: u8) -> Option<Self> {
+        if mask == 0 || mask > 0b0111_1111 {
+            None
+        } else {
+            Some(Self(mask))
+        }
+    }
+
+    /// Iterates the selected weekdays in Monday-first order.
+    pub fn days(self) -> impl Iterator<Item = Weekday> {
+        Weekday::ALL
+            .into_iter()
+            .filter(move |day| self.contains(*day))
     }
 }
 
@@ -413,5 +435,20 @@ mod tests {
             assert!(Weekdays::ALL.contains(day));
         }
         assert!(Weekdays::from_days(&[]).is_empty());
+    }
+
+    #[test]
+    fn weekday_masks_round_trip_and_reject_invalid_values() {
+        let weekdays = Weekdays::from_days(&[Weekday::Mon, Weekday::Wed, Weekday::Sun]);
+        let mask = weekdays.to_mask();
+        assert_eq!(mask, 0b0100_0101);
+        assert_eq!(Weekdays::from_mask(mask), Some(weekdays));
+        assert_eq!(Weekdays::ALL.to_mask(), 0x7f);
+        assert_eq!(Weekdays::from_mask(0x7f), Some(Weekdays::ALL));
+        assert_eq!(Weekdays::from_mask(0), None);
+        assert_eq!(Weekdays::from_mask(0x80), None);
+        assert_eq!(Weekdays::from_mask(0xff), None);
+        let days: Vec<Weekday> = weekdays.days().collect();
+        assert_eq!(days, [Weekday::Mon, Weekday::Wed, Weekday::Sun]);
     }
 }

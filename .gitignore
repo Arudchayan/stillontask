@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+companion/node_modules/
+companion/.output/
+companion/.wxt/
+*.log
+.DS_Store
+Thumbs.db

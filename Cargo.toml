@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sot-core",
+    "crates/sot-store",
+    "crates/sot-bridge",
+    "crates/sot-platform-windows",
+    "crates/sot-surface-windows",
+    "crates/stillontask",
+    "crates/stillontask-nm",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+authors = ["Arudchayan"]
+repository = "https://github.com/Arudchayan/stillontask"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

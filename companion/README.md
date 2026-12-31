@@ -284,7 +284,13 @@ the binary):
   accept), client-side server-image verification, the DACL readback, and the host
   binary reading real framed stdin and writing stdout (including rejection of an
   untrusted server image).
-- **Not yet run:** a real browser session driving the extension end to end
-  (Chrome/Edge loading the unpacked build with the pinned key, launching the
-  registered native host and displaying the popup). That remains the week-0
-  spike's manual verification step.
+- Real browser end-to-end (31 Dec 2026, see
+  `docs/design/11-browser-e2e.md`): Microsoft Edge 159 (stable) and Chrome for
+  Testing 151 loaded the unpacked build with the pinned ID, launched the
+  registered `stillontask-nm.exe`, got `hello_ack` from the tray bridge
+  (`bridge: client connected` / `bridge: disconnected`), reported
+  `alpha.test` → `beta.test` → `gamma.test` → `beta.test` across navigation
+  and tab switches, rendered the popup (`Connected`, `beta.test`), and showed
+  `msedge.exe · beta.test` / `chrome.exe · beta.test` in the tray Today
+  window. Branded Google Chrome 159 ignores `--load-extension` (blocked since
+  Chrome 137/142); there use `chrome://extensions` → **Load unpacked**.

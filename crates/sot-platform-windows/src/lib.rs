@@ -18,6 +18,7 @@ pub mod error;
 pub mod foreground;
 pub mod hook;
 pub mod idle;
+pub mod meeting;
 pub mod metrics;
 pub mod power;
 pub mod session;

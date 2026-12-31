@@ -6,7 +6,7 @@ Research, design and decisions for **StillOnTask**: a featherweight, free, MIT-l
 
 ## Implementation status (pre-alpha)
 
-In the repository now: `sot-core` (pure rule engine), `sot-store` (AEAD + DPAPI key wrap), `sot-copy` (66 built-in English L0–L2 lines), `sot-bridge` + `stillontask-nm` (protocol v1, hardened multi-client `PipeHub`, pinned extension ID), `sot-platform-windows` (foreground hook/UWP/idle/session/power/DPAPI/autostart/metrics), `sot-surface-windows` (no-activate card + Today window), `stillontask` (tray runtime: config, engine, encrypted snapshots, bridge ingest, cards, Today, menu), `companion/` (monitoring-only WXT MV3 extension + host registration scripts), `packaging/` (unsigned per-user NSIS installer + release staging) and CI workflows. Not yet verified: real-browser companion run, clean-VM install/uninstall, toast channel, real tray click-through. Next milestones are in [README.md](../README.md) and the synthesis.
+In the repository now: `sot-core` (pure rule engine), `sot-store` (AEAD + DPAPI key wrap), `sot-copy` (66 built-in English L0–L2 lines), `sot-bridge` + `stillontask-nm` (protocol v1, hardened multi-client `PipeHub`, pinned extension ID), `sot-platform-windows` (foreground hook/UWP/idle/session/power/meeting guard/DPAPI/autostart/metrics), `sot-surface-windows` (no-activate card + Today window), `stillontask` (tray runtime: config, engine, encrypted snapshots, bridge ingest, generic warning notifications, cards, Today, export/delete data, menu), `companion/` (monitoring-only WXT MV3 extension + host registration scripts), `packaging/` (unsigned per-user NSIS installer + release staging) and CI workflows. Verified: real-browser E2E in Edge 159 and Chrome for Testing 151 ([report](design/11-browser-e2e.md)); independent security/code audit ([report](design/12-alpha-audit.md), findings fixed except noted items). Not yet verified: latest NSIS installer edits compiled on a machine with NSIS 3, clean-VM install/upgrade/uninstall, real-browser run with the final audit-fix build, fuzz targets. Next milestones are in [README.md](../README.md) and the synthesis.
 
 ## Locked decisions (31 Dec 2026)
 
@@ -45,6 +45,8 @@ In the repository now: `sot-core` (pure rule engine), `sot-store` (AEAD + DPAPI 
 | [08-config-rule-engine.md](design/08-config-rule-engine.md) | TOML v1 schema, precedence, state machine, SQLite DDL, explain/dry-run, presets, CLI |
 | [09-architecture-review.md](design/09-architecture-review.md) | Adversarial review: contradictions, schedule realism, security deltas, M1–M10, go/no-go |
 | [10-tone-guide-copy-library.md](design/10-tone-guide-copy-library.md) | Voice principles, guardrails, 129-line copy library, UI microcopy, pack schema, QA |
+| [11-browser-e2e.md](design/11-browser-e2e.md) | Real-browser verification (Edge 159, Chrome for Testing 151), procedure, evidence, cleanup, manual Chrome steps |
+| [12-alpha-audit.md](design/12-alpha-audit.md) | Independent security/correctness audit: findings, verified-good checklist, test gaps, conditional GO |
 
 ## The plan in 60 seconds
 

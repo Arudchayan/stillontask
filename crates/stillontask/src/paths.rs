@@ -8,7 +8,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use sot_core::{AppConfig, CONFIG_SCHEMA, Config};
+use sot_core::{AppConfig, CONFIG_SCHEMA, Config, ConfigError};
 
 /// Directory name under `%LOCALAPPDATA%`.
 pub const APP_DIR_NAME: &str = "StillOnTask";
@@ -89,14 +89,43 @@ impl AppPaths {
     }
 }
 
-/// Why loading `config.toml` failed. `label` is a short code safe for a tray
-/// balloon; `detail` is for the diagnostic log.
+/// Why loading `config.toml` failed.
+///
+/// Log lines must never contain config text (TOML errors quote the offending
+/// line, which can include domains or group names), so only the short `label`
+/// and an optional 1-based source position are exposed for diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigLoadError {
     /// Short label such as `"config invalid"`.
     pub label: &'static str,
-    /// Diagnostic detail.
-    pub detail: String,
+    /// 1-based line of a TOML error, when the parser reported a span.
+    pub line: Option<usize>,
+    /// 1-based column of a TOML error, when the parser reported a span.
+    pub column: Option<usize>,
+}
+
+impl ConfigLoadError {
+    /// Code-only diagnostic summary: label plus optional `line`/`col`.
+    pub fn log_summary(&self) -> String {
+        match (self.line, self.column) {
+            (Some(line), Some(column)) => format!("{} (line {line}, col {column})", self.label),
+            (Some(line), None) => format!("{} (line {line})", self.label),
+            _ => self.label.to_owned(),
+        }
+    }
+}
+
+/// 1-based line and column of a TOML parse error inside `input`.
+fn toml_error_position(input: &str, err: &ConfigError) -> Option<(usize, usize)> {
+    let ConfigError::Toml(toml_err) = err else {
+        return None;
+    };
+    let span = toml_err.span()?;
+    let prefix = input.get(..span.start.min(input.len()))?;
+    let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
+    let column = prefix[line_start..].chars().count() + 1;
+    Some((line, column))
 }
 
 /// Reads and validates the config file at `path`.
@@ -106,19 +135,25 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigLoadError> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Err(ConfigLoadError {
                 label: "config missing",
-                detail: format!("{}: not found", path.display()),
+                line: None,
+                column: None,
             });
         }
-        Err(err) => {
+        Err(_) => {
             return Err(ConfigLoadError {
                 label: "config unreadable",
-                detail: format!("read {}: {err}", path.display()),
+                line: None,
+                column: None,
             });
         }
     };
-    Config::from_toml_str(&text).map_err(|err| ConfigLoadError {
-        label: "config invalid",
-        detail: format!("{}: {err}", path.display()),
+    Config::from_toml_str(&text).map_err(|err| {
+        let position = toml_error_position(&text, &err);
+        ConfigLoadError {
+            label: "config invalid",
+            line: position.map(|(line, _)| line),
+            column: position.map(|(_, column)| column),
+        }
     })
 }
 
@@ -242,14 +277,44 @@ mod tests {
 
         let missing = load_config(&paths.config).expect_err("missing");
         assert_eq!(missing.label, "config missing");
+        assert_eq!(missing.log_summary(), "config missing");
 
         fs::create_dir_all(&paths.root).expect("mkdir");
         fs::write(&paths.config, "schema = 1\n[[rules]]\nid = \"x\"\n").expect("write");
         let invalid = load_config(&paths.config).expect_err("invalid");
         assert_eq!(invalid.label, "config invalid");
+        let summary = invalid.log_summary();
+        assert!(summary.starts_with("config invalid"), "{summary}");
+        assert!(!summary.contains("rules"), "{summary}");
 
         fs::write(&paths.config, DEFAULT_CONFIG_TOML).expect("write");
         let loaded = load_config(&paths.config).expect("valid");
         assert_eq!(loaded, default_config());
+    }
+
+    #[test]
+    fn config_error_summary_has_position_but_no_config_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::from_local_app_data(dir.path());
+        fs::create_dir_all(&paths.root).expect("mkdir");
+        // Type error on line 3: the TOML detail quotes the line containing x.com.
+        fs::write(
+            &paths.config,
+            "schema = 1\n[groups.social]\ndomains = \"x.com\"\n",
+        )
+        .expect("write");
+
+        let err = load_config(&paths.config).expect_err("invalid");
+        assert_eq!(err.label, "config invalid");
+        assert_eq!(err.line, Some(3));
+        assert!(err.column.is_some(), "{err:?}");
+        let summary = err.log_summary();
+        assert!(
+            summary.starts_with("config invalid (line 3, col "),
+            "{summary}"
+        );
+        assert!(!summary.contains("x.com"), "{summary}");
+        assert!(!summary.contains("social"), "{summary}");
+        assert!(!summary.contains("domains"), "{summary}");
     }
 }

@@ -35,6 +35,10 @@ pub const MENU_OPEN_CONFIG: u32 = 6;
 pub const MENU_AUTOSTART: u32 = 7;
 /// Tray menu command: open the Today window.
 pub const MENU_TODAY: u32 = 8;
+/// Tray menu command: export plaintext usage data as JSON.
+pub const MENU_EXPORT_DATA: u32 = 9;
+/// Tray menu command: delete all usage history and encryption keys.
+pub const MENU_DELETE_DATA: u32 = 10;
 /// `NOTIFYICONDATAW::szTip` holds 128 UTF-16 units including the terminator.
 const TIP_MAX_UNITS: usize = 127;
 /// `NOTIFYICONDATAW::szInfoTitle` holds 64 UTF-16 units including the terminator.
@@ -324,6 +328,19 @@ impl TrayIcon {
                 w!("Open config folder"),
             );
             let _ = AppendMenuW(menu, MF_STRING, MENU_AUTOSTART as usize, autostart_label);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_EXPORT_DATA as usize,
+                w!("Export data…"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_DELETE_DATA as usize,
+                w!("Delete all data…"),
+            );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, w!("Exit"));
             // Required so the menu dismisses when clicking elsewhere.

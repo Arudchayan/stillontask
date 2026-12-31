@@ -429,28 +429,56 @@ fn apply_initial_geometry(hwnd: HWND) {
     }
 }
 
-/// Resize the window for a new DPI, keeping the suggested top-left position
-/// clamped inside the nearest monitor's work area.
+/// Clamps `desired` inside `work`, preserving its size where it fits and
+/// shrinking oversized dimensions to the work area.
+fn clamp_to_work(desired: Rect, work: Rect) -> Rect {
+    let work_w = work.width().max(1);
+    let work_h = work.height().max(1);
+    let w = desired.width().clamp(1, work_w);
+    let h = desired.height().clamp(1, work_h);
+    let x = desired
+        .left
+        .clamp(work.left, (work.right - w).max(work.left));
+    let y = desired.top.clamp(work.top, (work.bottom - h).max(work.top));
+    Rect::new(x, y, x + w, y + h)
+}
+
+/// Applies the DPI change: uses the OS-suggested RECT (which keeps the user's
+/// window size scaled to the new DPI) clamped to the nearest monitor's work
+/// area. Falls back to the default DIP size centered on the work area when the
+/// OS did not supply a usable rectangle.
 fn handle_dpi_changed(hwnd: HWND, new_dpi: u32, suggested: Option<Rect>) {
     // SAFETY: `hwnd` is the live window on the GUI thread; queries are read-only
     // and SetWindowPos only moves/resizes this window.
     unsafe {
         let dpi = effective_dpi(new_dpi);
-        let scale = dpi as f32 / 96.0;
         let work = monitor_work_area(hwnd);
-        let (w, h) = outer_size_for_client(
-            px(DEFAULT_WIDTH_DIP, scale),
-            px(DEFAULT_HEIGHT_DIP, scale),
-            dpi,
+        let desired = match suggested {
+            Some(rect) if rect.width() > 0 && rect.height() > 0 => rect,
+            _ => {
+                let scale = dpi as f32 / 96.0;
+                let (w, h) = outer_size_for_client(
+                    px(DEFAULT_WIDTH_DIP, scale),
+                    px(DEFAULT_HEIGHT_DIP, scale),
+                    dpi,
+                );
+                let w = w.min(work.width()).max(1);
+                let h = h.min(work.height()).max(1);
+                let x = work.left + ((work.width() - w) / 2).max(0);
+                let y = work.top + ((work.height() - h) / 2).max(0);
+                Rect::new(x, y, x + w, y + h)
+            }
+        };
+        let clamped = clamp_to_work(desired, work);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            clamped.left,
+            clamped.top,
+            clamped.width(),
+            clamped.height(),
+            SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        let w = w.min(work.width()).max(1);
-        let h = h.min(work.height()).max(1);
-        let (raw_x, raw_y) = suggested
-            .map(|r| (r.left, r.top))
-            .unwrap_or((work.left, work.top));
-        let x = raw_x.clamp(work.left, (work.right - w).max(work.left));
-        let y = raw_y.clamp(work.top, (work.bottom - h).max(work.top));
-        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
@@ -511,14 +539,24 @@ fn gui_thread(model: TodayViewModel, shared: Arc<Shared>, ready: Sender<Result<(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
         apply_initial_geometry(hwnd);
+        // Publish the handle before showing the window: `WM_DESTROY` clears
+        // `open`/`hwnd`, so setting them afterwards could resurrect a closed
+        // window's state. If the window dies before/while showing, report an
+        // error instead of returning a handle to a dead HWND.
+        shared.hwnd.store(hwnd.0 as isize, Ordering::Release);
+        shared.open.store(true, Ordering::Release);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
 
-        shared.hwnd.store(hwnd.0 as isize, Ordering::Release);
-        shared.open.store(true, Ordering::Release);
-        if ready.send(Ok(())).is_err() {
-            // The caller vanished before receiving the handle; tear down.
-            let _ = DestroyWindow(hwnd);
+        if IsWindow(Some(hwnd)).as_bool() && shared.open.load(Ordering::Acquire) {
+            if ready.send(Ok(())).is_err() {
+                // The caller vanished before receiving the handle; tear down.
+                let _ = DestroyWindow(hwnd);
+            }
+        } else {
+            shared.open.store(false, Ordering::Release);
+            shared.hwnd.store(0, Ordering::Release);
+            let _ = ready.send(Err(SurfaceError::ThreadExited));
         }
 
         let mut msg = MSG::default();
@@ -977,5 +1015,31 @@ unsafe fn draw_text_in(
         if let Some(old_font) = old_font {
             SelectObject(hdc, old_font);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpi_change_keeps_suggested_size_and_clamps_to_work_area() {
+        let work = Rect::new(0, 0, 1920, 1040);
+        // A user-resized window keeps the OS-suggested rect untouched.
+        let suggested = Rect::new(200, 100, 900, 700);
+        assert_eq!(clamp_to_work(suggested, work), suggested);
+        // Partly off-screen: position is pulled inside, size is preserved.
+        let off = Rect::new(-100, -50, 500, 300);
+        assert_eq!(clamp_to_work(off, work), Rect::new(0, 0, 600, 350));
+        // Oversized: dimensions shrink to the work area.
+        let huge = Rect::new(100, 100, 2500, 1500);
+        assert_eq!(clamp_to_work(huge, work), Rect::new(0, 0, 1920, 1040));
+        // Secondary monitor with negative origin.
+        let left_work = Rect::new(-1280, 0, 0, 1024);
+        let moved = Rect::new(-1500, 40, -900, 640);
+        assert_eq!(
+            clamp_to_work(moved, left_work),
+            Rect::new(-1280, 40, -680, 640)
+        );
     }
 }

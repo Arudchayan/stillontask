@@ -30,11 +30,18 @@ fn input_blob(data: &[u8], what: &'static str) -> Result<CRYPT_INTEGER_BLOB, Pla
 fn take_output(output: CRYPT_INTEGER_BLOB) -> Vec<u8> {
     let mut plain = Vec::new();
     if !output.pbData.is_null() {
-        if output.cbData > 0 {
+        let len = output.cbData as usize;
+        if len > 0 {
             // SAFETY: on success DPAPI returns `cbData` initialized bytes at
             // `pbData`; the slice is copied before the allocation is freed.
-            plain = unsafe { core::slice::from_raw_parts(output.pbData, output.cbData as usize) }
-                .to_vec();
+            plain = unsafe { core::slice::from_raw_parts(output.pbData, len) }.to_vec();
+            // Scrub the DPAPI-owned buffer before freeing it: LocalFree does not
+            // zero memory, so a plaintext copy would otherwise linger on the heap.
+            for index in 0..len {
+                // SAFETY: `index < cbData` and `pbData` points to `cbData` writable
+                // bytes owned by us until LocalFree below.
+                unsafe { output.pbData.add(index).write_volatile(0) };
+            }
         }
         // SAFETY: `pbData` was allocated by CryptProtectData/CryptUnprotectData
         // with LocalAlloc and is freed exactly once here.

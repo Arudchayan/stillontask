@@ -79,6 +79,20 @@ InstallDirRegKey HKCU "${REG_SETTINGS}" "InstallDir"
 
 !insertmacro MUI_LANGUAGE "English"
 
+; Asks a running tray instance to exit (polite WM_CLOSE, retried once) so the
+; installer can replace the executables.
+Function CloseRunningTray
+  FindWindow $0 "StillOnTask.HiddenWindow" "StillOnTask"
+  StrCmp $0 0 close_tray_done
+    SendMessage $0 ${WM_CLOSE} 0 0 /TIMEOUT=2000
+    Sleep 1500
+  FindWindow $0 "StillOnTask.HiddenWindow" "StillOnTask"
+  StrCmp $0 0 close_tray_done
+    SendMessage $0 ${WM_CLOSE} 0 0 /TIMEOUT=2000
+    Sleep 1500
+  close_tray_done:
+FunctionEnd
+
 ; Writes the shared Chromium native-messaging manifest into
 ; $INSTDIR\native-host. The path value must be an absolute Windows path with
 ; backslashes escaped for JSON, so they are doubled here at runtime.
@@ -124,6 +138,15 @@ Section "StillOnTask" SEC_APP
   SetShellVarContext current
   SetOverwrite on
   SetOutPath "$INSTDIR"
+
+  ; Upgrade path: warn that browser-connected companion hosts can keep
+  ; stillontask-nm.exe in use, then ask the tray to exit before replacing files.
+  IfSilent upgrade_notice_done
+  IfFileExists "$INSTDIR\${NM_EXE}" upgrade_notice upgrade_notice_done
+  upgrade_notice:
+    MessageBox MB_OK|MB_ICONINFORMATION "Setup will close a running StillOnTask tray.$\n$\nIf a browser is connected to the StillOnTask Companion, close that browser window first: it can keep stillontask-nm.exe in use and make the upgrade fail." IDOK
+  upgrade_notice_done:
+  Call CloseRunningTray
 
   File /oname=${APP_EXE} "${SOURCE_DIR}\${APP_EXE}"
   File /oname=${NM_EXE} "${SOURCE_DIR}\${NM_EXE}"
@@ -187,11 +210,24 @@ Section "Uninstall"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 
-  ; Only our own Run value, native-host keys and app keys.
+  ; Only our own Run value, native-host keys and app keys. A browser host key
+  ; is removed only when its default value still points at our manifest
+  ; (matches companion/scripts/uninstall-host.ps1); keys pointing at another
+  ; install or a dev registration are left untouched.
   DeleteRegValue HKCU "${REG_RUN}" "StillOnTask"
-  DeleteRegKey HKCU "${REG_CHROME_HOST}"
-  DeleteRegKey HKCU "${REG_EDGE_HOST}"
-  DeleteRegKey HKCU "${REG_BRAVE_HOST}"
+  StrCpy $R0 "$INSTDIR\${HOST_MANIFEST}"
+  ReadRegStr $1 HKCU "${REG_CHROME_HOST}" ""
+  StrCmp $1 $R0 0 uninstall_chrome_host_done
+    DeleteRegKey HKCU "${REG_CHROME_HOST}"
+  uninstall_chrome_host_done:
+  ReadRegStr $1 HKCU "${REG_EDGE_HOST}" ""
+  StrCmp $1 $R0 0 uninstall_edge_host_done
+    DeleteRegKey HKCU "${REG_EDGE_HOST}"
+  uninstall_edge_host_done:
+  ReadRegStr $1 HKCU "${REG_BRAVE_HOST}" ""
+  StrCmp $1 $R0 0 uninstall_brave_host_done
+    DeleteRegKey HKCU "${REG_BRAVE_HOST}"
+  uninstall_brave_host_done:
   DeleteRegKey HKCU "${REG_UNINSTALL}"
   DeleteRegKey HKCU "${REG_SETTINGS}"
 

@@ -164,31 +164,38 @@ impl EncryptedStore {
     /// Decrypt and deserialize the payload. Returns `Ok(None)` if no data file exists
     /// yet (neither `state.bin` nor `state.bak`).
     ///
-    /// If the primary is missing, unreadable, fails authentication, or does not
-    /// deserialize, the backup is tried; if the backup works, it is returned and
-    /// best-effort restored as the primary. If neither yields a value, the result is
-    /// [`StoreError::Corrupt`].
+    /// If the primary is missing, fails authentication, or does not deserialize,
+    /// the backup is tried; if the backup works, it is returned and best-effort
+    /// restored as the primary. If neither yields a value, the result is
+    /// [`StoreError::Corrupt`]. A real I/O error reading an existing file (for
+    /// example a transient lock or a permission problem) is returned as
+    /// [`StoreError::Io`] instead of being treated as corruption, so callers do
+    /// not destroy recoverable data.
     pub fn load<T: DeserializeOwned>(&self) -> Result<Option<T>, StoreError> {
         let primary_path = self.dir.join(STATE_FILE);
         let backup_path = self.dir.join(BACKUP_FILE);
 
-        let primary_missing = match fs::read(&primary_path) {
-            Ok(bytes) => {
-                if let Ok(value) = self.decode_value::<T>(&bytes) {
-                    return Ok(Some(value));
-                }
-                false
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-            Err(_) => false,
+        let primary = match fs::read(&primary_path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(StoreError::Io(e)),
         };
+        if let Some(bytes) = &primary
+            && let Ok(value) = self.decode_value::<T>(bytes)
+        {
+            return Ok(Some(value));
+        }
 
         let backup = match fs::read(&backup_path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && primary_missing => return Ok(None),
-            Err(_) => return Err(StoreError::Corrupt),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && primary.is_none() => {
+                return Ok(None);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::Corrupt);
+            }
+            Err(e) => return Err(StoreError::Io(e)),
         };
-
         let value = self
             .decode_value::<T>(&backup)
             .map_err(|_| StoreError::Corrupt)?;

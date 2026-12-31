@@ -17,17 +17,18 @@
 | Area | Status (pre-alpha) |
 |---|---|
 | Foreground app tracking — out-of-context Win32 foreground hook + 1 Hz reconcile, UWP child resolution, idle (`GetLastInputInfo`), lock/suspend/session handling | Merged (`sot-platform-windows`, wired into the tray) |
-| Tray app + alpha runtime - tray menu (**Open Today**, **Pause 1h / Resume**, **Nudge me now**, **Stop for today**, **Reload config**, **Open config folder**, **Enable / Disable auto-start**, **Exit**), left-click opens Today, first-run default config, config reload, DPAPI-sealed engine snapshots, companion pipe ingest, no-activate nudge cards with a deferral queue | Merged in `crates/stillontask`; unit/integration tests and real-host smoke runs pass; clean-VM and real-browser verification still pending |
+| Tray app + alpha runtime — tray menu (**Open Today**, **Pause 1h / Resume**, **Nudge me now**, **Stop for today**, **Reload config**, **Open config folder**, **Enable / Disable auto-start**, **Export data…**, **Delete all data…**, **Exit**), left-click opens Today, first-run hint, config reload, DPAPI-sealed engine snapshots, companion pipe ingest, generic tray notifications for pre-limit warnings, no-activate nudge cards with a deferral queue | Merged in `crates/stillontask`; unit/integration tests, real-host and real-browser smoke runs pass; clean-VM installer verification still pending |
 | TOML config (`schema = 1`) + deterministic rule engine — groups, sites, apps, daily limits, weekdays, quiet hours, escalation/ceiling, nudge triggers, caps, cooldowns, snapshots | Merged and tested (`sot-core`); loaded by the tray (invalid config falls back to built-in defaults and shows a tray balloon) |
 | Encrypted store — XChaCha20-Poly1305 AEAD records, random 256-bit key wrapped by Windows DPAPI, atomic writes with backup, key-loss detection and reset | Merged and tested (`sot-store`, DPAPI adapter); the tray saves snapshots under `%LOCALAPPDATA%\StillOnTask\data\` |
 | No-activate Win32/GDI nudge card (never steals focus) | Merged (`sot-surface-windows`) and wired into the tray for nudges and "Nudge me now" previews |
-| Companion extension — WXT/MV3, Chrome/Edge, permissions `storage`, `tabs`, `nativeMessaging` only; stable pinned extension ID via manifest `key`; reduces the active tab to a base domain locally | Merged and unit-tested (`companion/`); manual end-to-end browser run still pending |
-| Native host + bridge - `stillontask-nm.exe`, protocol v1 framing/validation, pinned-origin caller allowlist, per-user named-pipe helpers (`PipeHub` with current-user DACL, peer image/session checks, multi-client ingest); tray-side pipe server ingesting site observations | Merged and tested (`sot-bridge`, `stillontask-nm`, `crates/stillontask/src/bridge.rs`); two concurrent host connections verified against the real tray; real-browser run still pending |
+| Companion extension — WXT/MV3, Chrome/Edge, permissions `storage`, `tabs`, `nativeMessaging` only; stable pinned extension ID via manifest `key`; reduces the active tab to a base domain locally | Merged, unit-tested, and verified end-to-end in Edge 159 and Chrome for Testing 151 (branded Chrome 159 requires manual unloaded-extension loading; see [`docs/design/11-browser-e2e.md`](docs/design/11-browser-e2e.md)) |
+| Native host + bridge — `stillontask-nm.exe`, protocol v1 framing/validation, pinned-origin caller allowlist, per-user named-pipe helpers (`PipeHub` with current-user DACL, peer image/session checks, multi-client ingest, 8-client cap + frame pacing); tray-side pipe server ingesting site observations | Merged and tested (`sot-bridge`, `stillontask-nm`, `crates/stillontask/src/bridge.rs`); two concurrent host connections verified against the real tray; real browser → host → tray verified |
 | Opt-in auto-start — `HKCU\...\Run` value `StillOnTask` with `--autostart`, never enabled on its own | Platform library merged; tray menu toggle merged |
 | Nudge copy packs - built-in English L0-L2 copy (Quiet, Gentle, Coach) with rendering, rotation and linting | Merged (`sot-copy`); tray nudge cards render from it |
 | Today window | Merged (`sot-surface-windows`); wired to tray left-click and **Open Today**, updates each tick while open |
-| Plain-JSON export, onboarding wizard, TOML hot reload, CLI, Firefox companion | Planned for later alpha/beta milestones |
-| Per-user NSIS installer, SHA-256 checksums, CI and release workflows | Scripts and workflows added (`packaging/`, `.github/workflows/`); installer compiles with NSIS 3 but is not yet verified by installing on a clean Windows VM |
+| Plain-JSON export (**Export data…**), **Delete all data…** (store reset, rules kept), generic tray notifications for 80% / 5-minute warnings, meeting-app suppression (Zoom/Teams/Webex/WeCom), config idle threshold, per-monitor DPI | Merged in `crates/stillontask`; covered by unit tests |
+| Onboarding wizard, TOML hot reload, CLI, Firefox companion, encrypted export, toast/COM activator, L3/L4 packs | Planned for later alpha/beta milestones |
+| Per-user NSIS installer, SHA-256 checksums, CI and release workflows | Scripts and workflows added (`packaging/`, `.github/workflows/`); latest installer-upgrade/uninstall-ownership edits are syntax-reviewed but not NSIS-compiled here, and clean-VM install/upgrade/uninstall verification is still pending |
 
 **Tone ladder:** 0 Quiet · 1 Gentle (default) · 2 Coach · 3 Snarky (18+, opt-in) · 4 Savage (18+, opt-in, bleeped profanity only, animated card, capped). The alpha ships **L0–L2 only**; nothing above Coach exists yet.
 
@@ -82,9 +83,11 @@ Release builds use the Windows GUI subsystem, so no console window appears. On f
 - **Reload config** — re-reads `config.toml` without restarting (an invalid file keeps the previous rules and shows a tray balloon).
 - **Open config folder** — opens `%LOCALAPPDATA%\StillOnTask` in Explorer.
 - **Enable / Disable auto-start** — opt-in per-user logon entry (`HKCU\...\Run`, off by default).
+- **Export data…** — after a plaintext warning, writes the current day's engine snapshot as pretty JSON to `%LOCALAPPDATA%\StillOnTask\export.json` (plaintext; no config, key, URLs or titles).
+- **Delete all data…** — after confirmation, resets the encrypted store and today's engine state (new key; `config.toml` rules are kept; `export.json` is not touched).
 - **Exit** — saves state and quits.
 
-The tooltip shows the current app and, when a fresh companion observation exists, the active base domain. Nudges appear as no-activate Win32/GDI cards with **Back to it**, **5 more minutes** and **Done for today**; nudges deferred by fullscreen, presentation, DND or lock are queued for a short window. Higher tone levels (Snarky/Savage) are not implemented yet.
+The tooltip shows the current app and, when a fresh companion observation exists, the active base domain. **80% and 5-minute warnings** appear as generic tray notifications without target names ("A limit is almost up." / "Five minutes left on a limit."). Boundary and check-in nudges appear as no-activate Win32/GDI cards with **Back to it**, **5 more minutes** (hidden after the two-snooze daily cap) and **Done for today**; nudges deferred by fullscreen, presentation, DND, lock or a running meeting app (Zoom, Teams, Webex, WeCom) are queued for up to five minutes. Higher tone levels (Snarky/Savage) are not implemented yet.
 
 Useful flags (accepted by both debug and release builds):
 
@@ -100,9 +103,10 @@ Useful flags (accepted by both debug and release builds):
 |---|---|
 | Config (plaintext, editable) | `%LOCALAPPDATA%\StillOnTask\config.toml` — created from built-in defaults on first run if missing; never overwritten |
 | Encrypted state | `%LOCALAPPDATA%\StillOnTask\data\` — `state.bin` (current engine snapshot), `state.bak` (previous valid generation), `key.blob` (DPAPI-wrapped store key) |
+| Manual export (plaintext) | `%LOCALAPPDATA%\StillOnTask\export.json` — only when you choose **Export data…**; delete it manually when done |
 | Diagnostic log | Only where you point `--log` |
 
-Snapshots are saved at most every 30 seconds while dirty and on suspend/exit. If the key is missing or the store is unreadable/corrupt, the runtime resets the store and starts fresh (logged as `history reset`); data cannot be recovered without the DPAPI key. See [PRIVACY.md](PRIVACY.md) for the full data description.
+Snapshots are saved at most every 30 seconds while dirty and on suspend/exit. If the key is missing, unwrapping fails, or the store is corrupt/invalid, the runtime resets the store and starts fresh (logged as `history reset`); data cannot be recovered without the DPAPI key. A transient I/O error reading the store does **not** delete anything: the app runs in memory for that session and tries again on the next start (logged as `store io error`). Idle time, quiet hours and the rule limits come from `config.toml`; the default idle threshold is 60 s. See [PRIVACY.md](PRIVACY.md) for the full data description.
 
 ### Companion extension
 
@@ -125,7 +129,7 @@ The extension talks to `com.stillontask.host` (`stillontask-nm.exe`). The releas
 .\companion\scripts\uninstall-host.ps1                                              # removes it again
 ```
 
-See [`companion/README.md`](companion/README.md) and [`companion/scripts/install-host.ps1`](companion/scripts/install-host.ps1) for details. A real browser session driving the extension end to end (unpacked build → registered host → tray) is still a pending manual verification step.
+See [`companion/README.md`](companion/README.md) and [`companion/scripts/install-host.ps1`](companion/scripts/install-host.ps1) for details. A real browser session driving the extension end to end (unpacked build → registered host → tray → Today window) was verified in Edge 159 and Chrome for Testing 151; branded Chrome 159 blocks `--load-extension`, so load it manually via `chrome://extensions` → Load unpacked. See [`docs/design/11-browser-e2e.md`](docs/design/11-browser-e2e.md) for the procedure and evidence.
 
 ### Package a release
 
@@ -228,8 +232,8 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for setup, commit style and the PR chec
 
 | Milestone | Scope |
 |---|---|
-| **Pre-alpha (now)** | Week-0 spikes and slim-alpha runtime merged (config, encrypted store, rule engine, nudge cards from `sot-copy`, verified multi-client companion pipe, auto-start toggle, Today window, unsigned installer scripts, CI). Clean-VM and real-browser verification pending |
-| **v0.1 slim alpha** | Tray app + TOML rules + encrypted store + L0–L2 nudges (no-activate card, generic toast) + monitoring companion for Chrome/Edge + opt-in auto-start + unsigned per-user NSIS installer with SHA-256 checksums |
+| **Pre-alpha (now)** | Week-0 spikes and slim-alpha runtime merged (config, encrypted store, rule engine, nudge cards from `sot-copy`, generic tray notifications, verified multi-client companion pipe, auto-start toggle, Today window, export/delete data, audit fixes, unsigned installer scripts, CI). Real-browser E2E verified; clean-VM installer verification and parser fuzz targets pending |
+| **v0.1 slim alpha** | Tray app + TOML rules + encrypted store + L0–L2 nudges (no-activate card, generic warnings) + monitoring companion for Chrome/Edge + opt-in auto-start + unsigned per-user NSIS installer with SHA-256 checksums |
 | **v0.2 public beta** | Snarky (18+, opt-in), L4 Savage (18+, opt-in, bleeped profanity, animated card, capped 1/day and 3/week), richer dashboard, TOML hot reload, CLI, weekly report, Firefox companion, game/preset support, companion store listings |
 | **v1.0** | Free strict enforcement (Normal / Stubborn), profiles, themes and custom packs, accessibility and localization groundwork, launch |
 | **After Windows v1.0** | macOS port, then Linux port (X11 full; Wayland best-effort via extension + idle) |
@@ -242,7 +246,7 @@ Deep docs live in [`docs/`](docs/README.md):
 
 - [Locked product decisions (ADR 0001)](docs/decisions/0001-product-decisions.md)
 - [Plan of record — research synthesis Rev 3](docs/research/00-synthesis.md)
-- [Design docs: config & rule engine, nudge delivery, architecture review, tone guide](docs/README.md)
+- [Design docs: config & rule engine, nudge delivery, tone guide, browser E2E, security audit](docs/README.md)
 
 ## License
 

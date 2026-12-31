@@ -7,8 +7,10 @@
 //! engine in memory so the tray still works. Saves are throttled to one every
 //! 30 seconds while dirty and forced on suspend and exit.
 
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sot_core::{Engine, EngineSnapshot};
@@ -19,6 +21,10 @@ use crate::paths::{AppPaths, ConfigLoadError, default_config, load_config};
 
 /// Wrapper format version for [`StoredState`].
 pub const STORED_STATE_VERSION: u32 = 1;
+/// Schema version for the plaintext JSON export document.
+pub const EXPORT_SCHEMA: u32 = 1;
+/// File name of the plaintext export inside the app directory.
+pub const EXPORT_FILE_NAME: &str = "export.json";
 /// Minimum interval between periodic snapshot saves while dirty.
 pub const SAVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Fixed DPAPI entropy binding the wrapped store key to this application.
@@ -41,6 +47,70 @@ impl StoredState {
             engine: engine.snapshot(),
         }
     }
+}
+
+/// Plaintext export document written by the tray's "Export data…" action.
+///
+/// The warning dialog tells the user this file is unencrypted. It carries only
+/// the Tier-0 state already in the encrypted store: rule ids, usage seconds and
+/// snapshot flags — never URLs, window titles or page content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportDocument {
+    /// Export schema version, currently [`EXPORT_SCHEMA`].
+    pub schema: u32,
+    /// Unix timestamp in seconds when the export was produced.
+    pub exported_at_unix: i64,
+    /// Decrypted state payload, same shape as the encrypted store record.
+    pub state: StoredState,
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs().min(i64::MAX as u64) as i64)
+}
+
+/// Serializes `state` as pretty-printed plaintext export JSON stamped with the
+/// current Unix time.
+pub fn export_json(state: &StoredState) -> Result<String, serde_json::Error> {
+    export_json_at(state, unix_now())
+}
+
+/// Deterministic variant of [`export_json`] with an explicit timestamp.
+pub fn export_json_at(
+    state: &StoredState,
+    exported_at_unix: i64,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(&ExportDocument {
+        schema: EXPORT_SCHEMA,
+        exported_at_unix,
+        state: state.clone(),
+    })
+}
+
+/// Atomically writes `bytes` to `path`: create parent directories, write a
+/// sibling temp file, fsync it, then rename over the target.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "export path has no parent directory".to_owned())?;
+    fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(EXPORT_FILE_NAME);
+    let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    result.map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        format!("write {}: {err}", path.display())
+    })
 }
 
 /// Current-user DPAPI key wrapping for the encrypted store.
@@ -123,8 +193,10 @@ fn reset_and_reopen(data_dir: &Path, log: &mut Vec<String>) -> Option<EncryptedS
 
 /// Opens the encrypted store in `data_dir` and loads [`StoredState`].
 ///
-/// Recoverable damage resets the store and reopens an empty one; unexpected
-/// errors leave the caller without a store (in-memory mode).
+/// Logical damage (missing/unwrappable/invalid key, corrupt/format/serde
+/// payload) resets the store and reopens an empty one. I/O errors never reset
+/// or delete anything: they leave the caller without a store (in-memory mode)
+/// so data survives transient sharing/permission failures.
 pub fn open_and_load(data_dir: &Path) -> StoreLoad {
     let mut log = Vec::new();
     match EncryptedStore::open(data_dir, &DpapiKeyWrap) {
@@ -134,6 +206,14 @@ pub fn open_and_load(data_dir: &Path) -> StoreLoad {
                 state,
                 log,
             },
+            Err(StoreError::Io(_)) => {
+                log.push("store io error: running in memory".to_owned());
+                StoreLoad {
+                    store: None,
+                    state: None,
+                    log,
+                }
+            }
             Err(err) if resets_history(&err) => {
                 log.push(format!(
                     "store load failed ({}); resetting history",
@@ -157,6 +237,14 @@ pub fn open_and_load(data_dir: &Path) -> StoreLoad {
                 }
             }
         },
+        Err(StoreError::Io(_)) => {
+            log.push("store io error: running in memory".to_owned());
+            StoreLoad {
+                store: None,
+                state: None,
+                log,
+            }
+        }
         Err(err) if resets_history(&err) => {
             log.push(format!(
                 "store open failed ({}); resetting history",
@@ -202,7 +290,9 @@ impl Runtime {
         let (config, config_error) = match load_config(&paths.config) {
             Ok(config) => (config, None),
             Err(err) => {
-                log.push(format!("{}: {}", err.label, err.detail));
+                // Code-only summary: never log TOML snippets (they can embed
+                // domains or group names from config.toml).
+                log.push(err.log_summary());
                 (default_config(), Some(err.label))
             }
         };
@@ -263,6 +353,58 @@ impl Runtime {
         Ok(())
     }
 
+    /// Path of the plaintext JSON export (`<root>/export.json`).
+    pub fn export_path(&self) -> PathBuf {
+        self.paths.root.join(EXPORT_FILE_NAME)
+    }
+
+    /// Writes the current snapshot as pretty plaintext JSON to
+    /// [`Self::export_path`] and returns the path written.
+    ///
+    /// Works in memory-only mode too: the export reflects the live engine, not
+    /// just the last throttled save.
+    pub fn export_data(&self) -> Result<PathBuf, String> {
+        let state = StoredState::capture(&self.engine);
+        let json = export_json(&state).map_err(|err| format!("serialize: {err}"))?;
+        let path = self.export_path();
+        write_atomic(&path, json.as_bytes())?;
+        Ok(path)
+    }
+
+    /// Deletes all usage history and encryption keys, then replaces the engine
+    /// with a fresh one built from the current config and persists it.
+    ///
+    /// `config.toml` is never touched: only the store directory's key/state
+    /// files are removed via [`EncryptedStore::reset`]. If any step fails the
+    /// error is returned (never swallowed) and the caller must report it.
+    pub fn reset_data(&mut self) -> Result<(), String> {
+        EncryptedStore::reset(&self.paths.data_dir)
+            .map_err(|err| format!("reset store: {}", store_error_kind(&err)))?;
+
+        // The old store handle held a key that no longer exists on disk.
+        self.store = None;
+        let config = self.engine.config().clone();
+        self.engine = Engine::new(config);
+        self.dirty = true;
+        self.last_save = None;
+
+        let store = EncryptedStore::open(&self.paths.data_dir, &DpapiKeyWrap)
+            .map_err(|err| format!("reopen store: {}", store_error_kind(&err)))?;
+        let state = StoredState::capture(&self.engine);
+        let saved = store.save(&state);
+        // Keep the reopened store even if the first save failed so the next
+        // periodic save can retry with the fresh state.
+        self.store = Some(store);
+        match saved {
+            Ok(()) => {
+                self.dirty = false;
+                self.last_save = Some(Instant::now());
+                Ok(())
+            }
+            Err(err) => Err(format!("save fresh state: {}", store_error_kind(&err))),
+        }
+    }
+
     /// Saves the snapshot when dirty and due (or immediately with `force`).
     ///
     /// Returns a code-only log line when a save was attempted and failed, so
@@ -303,6 +445,7 @@ impl Runtime {
 mod tests {
     use super::*;
     use crate::paths::{DEFAULT_CONFIG_TOML, ensure_default_config};
+    use sot_core::{Now, Observation};
     use std::fs;
 
     fn fresh_paths(dir: &tempfile::TempDir) -> AppPaths {
@@ -509,9 +652,249 @@ daily_limit_sec = 600
         );
         drop(rt);
 
+        // Parse errors log only label + position, never the TOML snippet
+        // (which can embed domains or group names).
+        fs::write(
+            &paths.config,
+            "schema = 1\n[groups.social]\ndomains = \"x.com\"\n",
+        )
+        .expect("write");
+        let (rt, log) = Runtime::open(paths.clone());
+        assert_eq!(rt.config_error(), Some("config invalid"));
+        assert!(
+            log.iter()
+                .any(|line| line.starts_with("config invalid (line 3, col ")),
+            "{log:?}"
+        );
+        assert!(
+            log.iter()
+                .all(|line| !line.contains("x.com") && !line.contains("social")),
+            "{log:?}"
+        );
+        drop(rt);
+
         // A valid config clears the error.
         fs::write(&paths.config, DEFAULT_CONFIG_TOML).expect("write");
         let (rt, _) = Runtime::open(paths);
         assert!(rt.config_error().is_none());
+    }
+
+    #[test]
+    fn store_io_errors_keep_files_and_run_in_memory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = fresh_paths(&dir);
+        let (mut rt, _) = Runtime::open(paths.clone());
+        rt.engine_mut().stop_for_today();
+        rt.mark_dirty();
+        assert_eq!(rt.maybe_save(Instant::now(), true), None);
+        drop(rt);
+        let key_before = fs::read(paths.data_dir.join("key.blob")).expect("key blob");
+
+        // A directory where state.bin belongs forces a real read I/O error.
+        let state_path = paths.data_dir.join("state.bin");
+        fs::remove_file(&state_path).expect("remove state");
+        fs::create_dir(&state_path).expect("state dir");
+        fs::write(state_path.join("keep"), b"marker").expect("marker");
+
+        let (mut rt, log) = Runtime::open(paths.clone());
+        assert!(
+            log.iter()
+                .any(|line| line == "store io error: running in memory"),
+            "{log:?}"
+        );
+        assert!(!log.iter().any(|line| line.contains("reset")), "{log:?}");
+        assert!(rt.store.is_none());
+        // Nothing was reset or deleted.
+        assert_eq!(
+            fs::read(paths.data_dir.join("key.blob")).expect("key kept"),
+            key_before
+        );
+        assert!(state_path.is_dir());
+        assert_eq!(
+            fs::read(state_path.join("keep")).expect("marker kept"),
+            b"marker"
+        );
+
+        // The engine still runs and counts usage in memory.
+        let start = Now::at(2026, 1, 12, 10, 0, 0);
+        let obs = Observation::new("chrome.exe", Some("x.com"), false);
+        for offset in 0..5 {
+            rt.engine_mut()
+                .tick(Now::from_unix(start.unix() + offset, 0), Some(&obs), true);
+        }
+        assert!(rt.engine().rule_status().iter().any(|s| s.usage_sec == 5));
+        // In-memory saves are no-ops and never touch the blocked path.
+        rt.mark_dirty();
+        assert_eq!(rt.maybe_save(Instant::now(), true), None);
+        assert!(state_path.is_dir());
+    }
+
+    #[test]
+    fn store_open_io_error_keeps_files_and_runs_in_memory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = fresh_paths(&dir);
+        fs::create_dir_all(paths.data_dir.join("key.blob")).expect("key dir");
+        fs::write(paths.data_dir.join("state.bin"), b"keep").expect("state file");
+
+        let (rt, log) = Runtime::open(paths.clone());
+        assert!(
+            log.iter()
+                .any(|line| line == "store io error: running in memory"),
+            "{log:?}"
+        );
+        assert!(!log.iter().any(|line| line.contains("reset")), "{log:?}");
+        assert!(rt.store.is_none());
+        assert!(paths.data_dir.join("key.blob").is_dir());
+        assert_eq!(
+            fs::read(paths.data_dir.join("state.bin")).expect("state kept"),
+            b"keep"
+        );
+    }
+
+    fn tick_social(rt: &mut Runtime, seconds: u64) {
+        let start = Now::at(2026, 1, 12, 10, 0, 0);
+        let obs = Observation::new("chrome.exe", Some("x.com"), false);
+        for offset in 0..seconds {
+            rt.engine_mut().tick(
+                Now::from_unix(start.unix() + offset as i64, 0),
+                Some(&obs),
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn export_json_has_schema_timestamp_and_state_and_roundtrips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = fresh_paths(&dir);
+        let (mut rt, _) = Runtime::open(paths.clone());
+        tick_social(&mut rt, 30);
+        let expected = StoredState::capture(rt.engine());
+        let social = expected
+            .engine
+            .rules
+            .iter()
+            .find(|rule| rule.rule_id == "social-30")
+            .expect("social rule snapshot");
+        assert_eq!(social.usage_sec, 30);
+        assert!(expected.engine.day.is_some());
+
+        // Deterministic helper: top-level keys, schema, timestamp and state.
+        let fixed = export_json_at(&expected, 1_767_225_600).expect("export json");
+        assert!(fixed.contains('\n'), "export must be pretty-printed");
+        let value: serde_json::Value = serde_json::from_str(&fixed).expect("valid JSON");
+        let object = value.as_object().expect("top-level object");
+        assert_eq!(object.len(), 3);
+        assert_eq!(value["schema"], EXPORT_SCHEMA);
+        assert_eq!(value["exported_at_unix"], 1_767_225_600i64);
+        assert_eq!(value["state"]["version"], STORED_STATE_VERSION);
+        assert_eq!(value["state"]["engine"]["stop_for_today"], false);
+        assert_eq!(value["state"]["engine"]["rules"][0]["rule_id"], "social-30");
+        assert_eq!(value["state"]["engine"]["rules"][0]["usage_sec"], 30);
+        let document: ExportDocument = serde_json::from_str(&fixed).expect("round-trip");
+        assert_eq!(document.schema, EXPORT_SCHEMA);
+        assert_eq!(document.exported_at_unix, 1_767_225_600);
+        assert_eq!(document.state, expected);
+
+        // Public helper stamps the current time.
+        let stamped: ExportDocument =
+            serde_json::from_str(&export_json(&expected).expect("stamped json"))
+                .expect("parse stamped");
+        assert_eq!(stamped.schema, EXPORT_SCHEMA);
+        assert!(stamped.exported_at_unix > 1_600_000_000);
+        assert_eq!(stamped.state, expected);
+
+        // Runtime::export_data writes to <root>/export.json, replacing any old file.
+        let export_path = paths.root.join("export.json");
+        assert_eq!(rt.export_path(), export_path);
+        fs::write(&export_path, "stale export").expect("stale export");
+        let written = rt.export_data().expect("export data");
+        assert_eq!(written, export_path);
+        let on_disk: ExportDocument =
+            serde_json::from_str(&fs::read_to_string(&export_path).expect("read export"))
+                .expect("parse export");
+        assert_eq!(on_disk.schema, EXPORT_SCHEMA);
+        assert_eq!(on_disk.state, expected);
+        assert!(
+            !fs::read_to_string(&export_path)
+                .expect("read")
+                .contains("stale")
+        );
+        // Atomic write leaves no temp file and never touches config.
+        let leftovers: Vec<String> = fs::read_dir(&paths.root)
+            .expect("read root")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert!(paths.config.exists());
+    }
+
+    #[test]
+    fn reset_data_clears_store_and_engine_but_keeps_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = fresh_paths(&dir);
+        let config_before = fs::read_to_string(&paths.config).expect("config");
+        let (mut rt, _) = Runtime::open(paths.clone());
+        tick_social(&mut rt, 90);
+        rt.engine_mut().stop_for_today();
+        rt.mark_dirty();
+        assert_eq!(rt.maybe_save(Instant::now(), true), None);
+        assert!(paths.data_dir.join("key.blob").exists());
+        assert!(paths.data_dir.join("state.bin").exists());
+        let old_key = fs::read(paths.data_dir.join("key.blob")).expect("old key");
+        let old_state = fs::read(paths.data_dir.join("state.bin")).expect("old state");
+        assert!(rt.engine().snapshot().day.is_some());
+        assert!(rt.engine().rule_status().iter().any(|s| s.usage_sec > 0));
+        assert!(rt.engine().snapshot().stop_for_today);
+
+        rt.reset_data().expect("reset data");
+
+        // Fresh engine: no day, no usage, not stopped, config intact.
+        let fresh = Engine::new(rt.engine().config().clone()).snapshot();
+        assert_eq!(rt.engine().snapshot(), fresh);
+        assert_eq!(rt.engine().snapshot().day, None);
+        assert!(!rt.engine().snapshot().stop_for_today);
+        assert!(rt.engine().rule_status().iter().all(|s| s.usage_sec == 0));
+        assert_eq!(
+            fs::read_to_string(&paths.config).expect("config kept"),
+            config_before
+        );
+        // New key and fresh snapshot were persisted; old ciphertext is gone.
+        assert!(rt.store.is_some());
+        let new_key = fs::read(paths.data_dir.join("key.blob")).expect("new key");
+        assert_ne!(new_key, old_key);
+        let new_state = fs::read(paths.data_dir.join("state.bin")).expect("new state");
+        assert_ne!(new_state, old_state);
+        drop(rt);
+
+        // Reopening loads the fresh snapshot without a history reset.
+        let (rt2, log) = Runtime::open(paths.clone());
+        assert!(!log.iter().any(|line| line.contains("reset")), "{log:?}");
+        let expected = Engine::new(rt2.engine().config().clone()).snapshot();
+        assert_eq!(rt2.engine().snapshot(), expected);
+        assert_eq!(
+            fs::read_to_string(&paths.config).expect("config kept"),
+            config_before
+        );
+    }
+
+    #[test]
+    fn failed_reset_reports_error_and_leaves_engine_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::from_local_app_data(dir.path());
+        fs::create_dir_all(&paths.root).expect("mkdir");
+        // A file where the store directory belongs makes EncryptedStore::reset fail.
+        fs::write(&paths.data_dir, b"not a directory").expect("blocker");
+        let (mut rt, _) = Runtime::open(paths);
+        assert!(rt.store.is_none());
+        rt.engine_mut().stop_for_today();
+        let before = rt.engine().snapshot();
+
+        let err = rt.reset_data().expect_err("reset must report failure");
+        assert!(err.starts_with("reset store:"), "{err}");
+        assert_eq!(rt.engine().snapshot(), before);
+        assert!(rt.store.is_none());
     }
 }

@@ -7,7 +7,7 @@
 use std::time::Instant;
 
 use sot_copy::{CopyTrigger, NudgeCopy, RenderContext};
-use sot_core::{Config, Effect, Target, Trigger};
+use sot_core::{Config, Effect, MAX_SNOOZES_PER_DAY, Target, Trigger};
 use sot_platform_windows::session::NotificationState;
 use sot_surface_windows::{CardButton, CardSpec};
 
@@ -89,6 +89,66 @@ pub fn trigger_code(trigger: Trigger) -> &'static str {
     }
 }
 
+/// How an engine effect is delivered to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryChannel {
+    /// No-activate nudge card with the standard action buttons.
+    Card,
+    /// Generic tray balloon without target names or action buttons.
+    GenericNotification,
+}
+
+/// Maps an engine trigger to its delivery channel.
+///
+/// Pre-limit warnings (`Warning80`, `FiveMinLeft`) are informational and use
+/// the generic notification channel (no target names, no buttons). Boundary
+/// and check-in triggers open the no-activate card.
+pub fn delivery_channel(trigger: Trigger) -> DeliveryChannel {
+    match trigger {
+        Trigger::Warning80 | Trigger::FiveMinLeft => DeliveryChannel::GenericNotification,
+        Trigger::LimitReached
+        | Trigger::ThirdOpenIn10Min
+        | Trigger::ReopenAfterLimit
+        | Trigger::NextDayRestart => DeliveryChannel::Card,
+    }
+}
+
+/// Title and body of one generic (target-free) notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationContent {
+    pub title: String,
+    pub body: String,
+}
+
+/// Fixed title for every generic warning notification.
+pub const GENERIC_NOTIFICATION_TITLE: &str = "StillOnTask";
+
+/// Copies `trigger` to its generic notification content, or `None` for
+/// triggers delivered on the card channel.
+///
+/// The text never contains the rule id, app or site name: notification text can
+/// persist in Notification Center or show on a lock screen, so a warning must
+/// not reveal what the user was doing.
+///
+/// Channel choice: the alpha delivers these notifications through the existing
+/// tray balloon (`TrayIcon::show_balloon` -> `Shell_NotifyIconW` with
+/// `NIF_INFO`, `NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME`). A real WinRT toast
+/// would require a Start Menu shortcut carrying an AUMID, HKCU COM
+/// registration and the `UI_Notifications` WinRT surface; the tray balloon
+/// needs none of that, adds no dependencies and keeps the slim-alpha binary
+/// lean. Tray is already the fallback + source of truth.
+pub fn generic_notification_content(trigger: Trigger) -> Option<NotificationContent> {
+    let body = match trigger {
+        Trigger::Warning80 => "A limit is almost up.",
+        Trigger::FiveMinLeft => "Five minutes left on a limit.",
+        _ => return None,
+    };
+    Some(NotificationContent {
+        title: GENERIC_NOTIFICATION_TITLE.to_owned(),
+        body: body.to_owned(),
+    })
+}
+
 /// Tone name shown in the card title. Level 0 never emits; it and level 1 are
 /// Gentle, level 2 Coach, then Snarky / Savage (post-alpha).
 pub fn tone_name(level: u8) -> &'static str {
@@ -148,33 +208,41 @@ pub fn card_content(
     }
 }
 
-/// The three nudge buttons: Back to it (primary), 5 more minutes, Done for today.
-pub fn card_buttons() -> Vec<CardButton> {
-    vec![
-        CardButton {
-            id: BTN_BACK_TO_IT.to_owned(),
-            label: "Back to it".to_owned(),
-            primary: true,
-        },
-        CardButton {
+/// Whether a rule with `snoozes_used` snoozes today may still be snoozed.
+pub fn snooze_allowed(snoozes_used: u8) -> bool {
+    snoozes_used < MAX_SNOOZES_PER_DAY
+}
+
+/// Action buttons for a nudge card: Back to it (primary), optionally 5 more
+/// minutes, Done for today. "5 more minutes" is omitted once the rule has
+/// exhausted its daily snooze allowance so the card never offers a refusal.
+pub fn card_buttons(allow_snooze: bool) -> Vec<CardButton> {
+    let mut buttons = vec![CardButton {
+        id: BTN_BACK_TO_IT.to_owned(),
+        label: "Back to it".to_owned(),
+        primary: true,
+    }];
+    if allow_snooze {
+        buttons.push(CardButton {
             id: BTN_FIVE_MORE.to_owned(),
             label: "5 more minutes".to_owned(),
             primary: false,
-        },
-        CardButton {
-            id: BTN_DONE.to_owned(),
-            label: "Done for today".to_owned(),
-            primary: false,
-        },
-    ]
+        });
+    }
+    buttons.push(CardButton {
+        id: BTN_DONE.to_owned(),
+        label: "Done for today".to_owned(),
+        primary: false,
+    });
+    buttons
 }
 
 /// Wraps card content into a surface spec with the standard buttons and timeout.
-pub fn card_spec(content: CardContent) -> CardSpec {
+pub fn card_spec(content: CardContent, allow_snooze: bool) -> CardSpec {
     CardSpec {
         title: content.title,
         body: content.body,
-        buttons: card_buttons(),
+        buttons: card_buttons(allow_snooze),
         auto_dismiss_ms: Some(CARD_AUTO_DISMISS_MS),
         accent: None,
     }
@@ -217,13 +285,10 @@ fn capitalize(text: &str) -> String {
 /// Sample Gentle card shown by the tray's "Nudge me now" action. It uses the
 /// real card surface with a demo target and never touches engine state.
 pub fn preview_card_spec() -> CardSpec {
-    card_spec(card_content(
-        Trigger::LimitReached,
-        1,
-        "Demo",
-        30 * 60,
-        30 * 60,
-    ))
+    card_spec(
+        card_content(Trigger::LimitReached, 1, "Demo", 30 * 60, 30 * 60),
+        true,
+    )
 }
 
 /// A nudge produced by the engine but not yet shown.
@@ -269,6 +334,8 @@ pub struct ShowGate {
     /// QUNS notification state; `None` when the query failed (does not veto).
     pub notification_state: Option<NotificationState>,
     pub foreground_fullscreen: bool,
+    /// A known conferencing executable is running (windowed call guard).
+    pub meeting_active: bool,
 }
 
 /// A card may be shown only when nothing is suppressing surfaces.
@@ -281,6 +348,7 @@ pub fn show_allowed(gate: &ShowGate) -> bool {
             .notification_state
             .is_none_or(|state| state.accepts_notifications())
         && !gate.foreground_fullscreen
+        && !gate.meeting_active
 }
 
 #[cfg(test)]
@@ -447,6 +515,30 @@ mod tests {
     }
 
     #[test]
+    fn snooze_button_is_omitted_when_the_daily_cap_is_reached() {
+        assert!(snooze_allowed(0));
+        assert!(snooze_allowed(MAX_SNOOZES_PER_DAY - 1));
+        assert!(!snooze_allowed(MAX_SNOOZES_PER_DAY));
+        assert!(!snooze_allowed(MAX_SNOOZES_PER_DAY + 1));
+
+        let content = card_content(Trigger::LimitReached, 1, "Social", 1800, 1800);
+        let allowed = card_spec(content.clone(), true);
+        let ids: Vec<&str> = allowed.buttons.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, [BTN_BACK_TO_IT, BTN_FIVE_MORE, BTN_DONE]);
+        assert_eq!(allowed.validate(), Ok(()));
+
+        let capped = card_spec(content, false);
+        let ids: Vec<&str> = capped.buttons.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, [BTN_BACK_TO_IT, BTN_DONE]);
+        assert_eq!(capped.validate(), Ok(()));
+
+        // Preview always keeps the snooze button.
+        let preview = preview_card_spec();
+        let preview_ids: Vec<&str> = preview.buttons.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(preview_ids, [BTN_BACK_TO_IT, BTN_FIVE_MORE, BTN_DONE]);
+    }
+
+    #[test]
     fn rule_label_comes_from_the_configured_target() {
         let config = Config::from_toml_str(
             r#"
@@ -554,6 +646,7 @@ mod tests {
             session_active: true,
             notification_state: Some(NotificationState::AcceptsNotifications),
             foreground_fullscreen: false,
+            meeting_active: false,
         };
         assert!(show_allowed(&open));
         // A failed QUNS query does not veto on its own.
@@ -599,8 +692,80 @@ mod tests {
                 notification_state: Some(NotificationState::Unknown(42)),
                 ..open
             },
+            ShowGate {
+                meeting_active: true,
+                ..open
+            },
         ] {
             assert!(!show_allowed(&blocked), "{blocked:?}");
+        }
+    }
+
+    #[test]
+    fn delivery_channel_routes_pre_limit_warnings_to_generic_notifications() {
+        for trigger in [Trigger::Warning80, Trigger::FiveMinLeft] {
+            assert_eq!(
+                delivery_channel(trigger),
+                DeliveryChannel::GenericNotification,
+                "{trigger:?}"
+            );
+        }
+        for trigger in [
+            Trigger::LimitReached,
+            Trigger::ReopenAfterLimit,
+            Trigger::ThirdOpenIn10Min,
+            Trigger::NextDayRestart,
+        ] {
+            assert_eq!(
+                delivery_channel(trigger),
+                DeliveryChannel::Card,
+                "{trigger:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_notification_copy_is_target_free_and_short() {
+        assert_eq!(generic_notification_content(Trigger::LimitReached), None);
+        assert_eq!(
+            generic_notification_content(Trigger::ReopenAfterLimit),
+            None
+        );
+        assert_eq!(
+            generic_notification_content(Trigger::ThirdOpenIn10Min),
+            None
+        );
+        assert_eq!(generic_notification_content(Trigger::NextDayRestart), None);
+
+        let warning = generic_notification_content(Trigger::Warning80).expect("warning content");
+        assert_eq!(warning.title, "StillOnTask");
+        assert_eq!(warning.body, "A limit is almost up.");
+        let five = generic_notification_content(Trigger::FiveMinLeft).expect("five-min content");
+        assert_eq!(five.title, "StillOnTask");
+        assert_eq!(five.body, "Five minutes left on a limit.");
+
+        // No rule id, app or site identifiers in the generic text.
+        let forbidden = [
+            "social",
+            "video",
+            "x.com",
+            "twitter",
+            "youtube",
+            "chrome",
+            "discord",
+            "rule",
+            "social-30",
+            "video-45",
+        ];
+        for trigger in [Trigger::Warning80, Trigger::FiveMinLeft] {
+            let content = generic_notification_content(trigger).expect("content");
+            let combined = format!("{} {}", content.title, content.body).to_lowercase();
+            for needle in forbidden {
+                assert!(!combined.contains(needle), "{trigger:?}: {combined}");
+            }
+            assert!(content.body.chars().count() <= MAX_CARD_TEXT_CHARS);
+            assert!(content.title.encode_utf16().count() <= 63);
+            assert!(content.body.encode_utf16().count() <= 255);
         }
     }
 

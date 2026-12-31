@@ -2,6 +2,7 @@
 
 use core::ffi::c_void;
 use core::mem::size_of;
+use std::cell::{RefCell, RefMut};
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use sot_platform_windows::autostart;
 use sot_platform_windows::foreground::{AppSnapshot, ForegroundResolver};
 use sot_platform_windows::hook::ForegroundWatcher;
 use sot_platform_windows::idle;
+use sot_platform_windows::meeting;
 use sot_platform_windows::metrics;
 use sot_platform_windows::power::{
     self, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
@@ -32,11 +34,12 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, KillTimer, MSG, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetTimer, SetWindowLongPtrW,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_NCCREATE, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, IDYES, KillTimer, MB_DEFBUTTON2,
+    MB_ICONWARNING, MB_YESNO, MSG, MessageBoxW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SW_SHOWNORMAL, SetTimer, SetWindowLongPtrW, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION,
+    WM_LBUTTONUP, WM_NCCREATE, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASS_STYLES,
+    WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -45,8 +48,9 @@ use crate::bridge::{self, ExtState};
 use crate::cli::{BenchmarkArgs, Cli};
 use crate::log::Logger;
 use crate::nudge::{
-    BTN_BACK_TO_IT, BTN_DONE, BTN_FIVE_MORE, PendingEffect, ShowGate, card_content, card_spec,
-    defer, expire_pending, preview_card_spec, rule_label, show_allowed, take_live, trigger_code,
+    BTN_BACK_TO_IT, BTN_DONE, BTN_FIVE_MORE, DeliveryChannel, PendingEffect, ShowGate,
+    card_content, card_spec, defer, delivery_channel, expire_pending, generic_notification_content,
+    preview_card_spec, rule_label, show_allowed, snooze_allowed, take_live, trigger_code,
 };
 use crate::paths::{self, AppPaths};
 use crate::runtime::Runtime;
@@ -60,17 +64,23 @@ const TIMER_TICK_ID: usize = 1;
 const TICK_MS: u32 = 1_000;
 /// "Pause 1h" lasts one hour.
 const PAUSE_SECONDS: u64 = 3_600;
-/// No input for this long means the user is idle.
-const IDLE_THRESHOLD_SECONDS: u64 = 60;
+/// Idle threshold used when no runtime config is available (benchmark mode).
+const DEFAULT_IDLE_THRESHOLD_SECONDS: u64 = 60;
 const BENCH_INSTANCE_TAG: &str = "benchmark";
 /// A card that outlives its 30 s auto-dismiss by this much is treated as gone.
 const CARD_VISIBLE_LIMIT: Duration = Duration::from_secs(35);
+/// One-time tray hint shown when the first run created `config.toml`.
+const FIRST_RUN_TIP: &str = "Watching. Left-click for Today; right-click for rules and auto-start.";
+/// Confirmation text for the "Delete all data…" tray action.
+const DELETE_CONFIRM_TEXT: &str = "Delete all StillOnTask usage history and encryption keys? This cannot be undone. Your config.toml rules are kept.";
 
 /// What the user is doing right now, recomputed on every tick/event.
 struct Activity {
     foreground: Option<AppSnapshot>,
     idle_seconds: u64,
     notification_state: Option<NotificationState>,
+    /// A known conferencing executable is running (sampled once per tick).
+    meeting_active: bool,
     /// Unpaused, unlocked, not suspended, foreground present and user not idle.
     active: bool,
 }
@@ -141,6 +151,7 @@ impl AppState {
                 foreground: None,
                 idle_seconds: 0,
                 notification_state: None,
+                meeting_active: false,
                 active: false,
             },
             log,
@@ -166,25 +177,43 @@ fn toggled_pause(now: Instant, current: Option<Instant>) -> Option<Instant> {
     }
 }
 
-/// Pure activity predicate used by the 1 Hz tick.
+/// Idle reading paired with the configured threshold (1..=3600 s).
+#[derive(Debug, Clone, Copy)]
+struct IdleSample {
+    seconds: u64,
+    threshold_seconds: u64,
+}
+
+/// Pure activity predicate used by the 1 Hz tick. `idle.threshold_seconds`
+/// comes from `config.app.idle_threshold_sec` (60 in benchmark mode).
 fn is_user_active(
     paused: bool,
     suspended: bool,
     locked: bool,
     session_active: bool,
     notification_state: Option<NotificationState>,
-    idle_seconds: u64,
+    idle: IdleSample,
     has_foreground: bool,
 ) -> bool {
     if paused || suspended || locked || !session_active || !has_foreground {
         return false;
     }
-    if idle_seconds >= IDLE_THRESHOLD_SECONDS {
+    if idle.seconds >= idle.threshold_seconds {
         return false;
     }
     // QUNS_NOT_PRESENT covers lock screen, screensaver and inactive sessions;
     // a failed QUNS query does not veto activity on its own.
     notification_state.is_none_or(NotificationState::is_present)
+}
+
+/// Idle threshold from the live config, or 60 s when no runtime exists.
+fn configured_idle_threshold(state: &AppState) -> u64 {
+    state
+        .runtime
+        .as_ref()
+        .map_or(DEFAULT_IDLE_THRESHOLD_SECONDS, |runtime| {
+            u64::from(runtime.engine().config().app.idle_threshold_sec)
+        })
 }
 
 fn process_age_ms() -> Option<f64> {
@@ -201,6 +230,9 @@ fn acquire_instance(benchmark: bool) -> Result<Option<SingleInstance>, PlatformE
 
 /// Entry point for both modes. Returns the process exit code.
 pub fn run(cli: Cli) -> i32 {
+    // Per-Monitor-V2 DPI awareness must be set before any window is created.
+    // A false result is non-fatal (awareness already set or refused by the OS).
+    let dpi_aware = sot_surface_windows::enable_per_monitor_dpi();
     let Cli {
         benchmark,
         log_path,
@@ -214,7 +246,10 @@ pub fn run(cli: Cli) -> i32 {
     };
 
     let log = Logger::open(log_path);
-    let state = Box::new(AppState::new(log, benchmark));
+    if !dpi_aware {
+        log.line("per-monitor DPI unavailable");
+    }
+    let state = Box::new(RefCell::new(AppState::new(log, benchmark)));
     let Ok(hwnd) = create_hidden_window(state) else {
         return match headless_args {
             Some(args) if args.seconds > 0 => crate::bench::run_headless(&args),
@@ -247,9 +282,10 @@ pub fn run(cli: Cli) -> i32 {
 
 /// Arms tray, hook, session notifications, timer and benchmark after the window exists.
 fn configure(hwnd: HWND) {
-    let Some(state) = state_mut(hwnd) else {
+    let Some(mut guard) = state_mut(hwnd) else {
         return;
     };
+    let state = &mut *guard;
 
     // Tray first: tray-ready latency is the budget we care about most.
     if let Some(mut tray) = TrayIcon::new(hwnd) {
@@ -286,6 +322,7 @@ fn configure(hwnd: HWND) {
     if let Some(snapshot) = state.resolver.resolve() {
         set_foreground(state, snapshot);
     }
+    refresh_meeting(state);
     refresh_activity(state);
     refresh_tray(state);
 
@@ -320,21 +357,34 @@ fn start_runtime(state: &mut AppState) {
             return;
         }
     };
-    match paths::ensure_default_config(&paths) {
-        Ok(true) => log_line(state, "default config created"),
-        Ok(false) => {}
-        Err(err) => log_line(state, &format!("default config write failed: {err}")),
-    }
+    let created = match paths::ensure_default_config(&paths) {
+        Ok(true) => {
+            log_line(state, "default config created");
+            true
+        }
+        Ok(false) => false,
+        Err(err) => {
+            log_line(state, &format!("default config write failed: {err}"));
+            false
+        }
+    };
     let (runtime, startup_log) = Runtime::open(paths);
     for line in &startup_log {
         log_line(state, line);
     }
-    if runtime.config_error().is_some()
-        && let Some(tray) = state.tray.as_mut()
-    {
+    let config_error = runtime.config_error().is_some();
+    state.runtime = Some(runtime);
+    if config_error && let Some(tray) = state.tray.as_mut() {
         tray.show_balloon("StillOnTask", "Config error — using defaults");
     }
-    state.runtime = Some(runtime);
+    // First-run nicety: one generic tray hint, only when this launch created
+    // config.toml and a tray icon exists. No wizard, dialog or user data.
+    if created
+        && let Some(tray) = state.tray.as_mut()
+        && tray.show_balloon("StillOnTask", FIRST_RUN_TIP)
+    {
+        log_line(state, "first-run hint shown");
+    }
 
     let ext = Arc::new(Mutex::new(ExtState::default()));
     if bridge::spawn(Arc::clone(&ext), state.log.clone()) {
@@ -348,21 +398,21 @@ fn teardown(hwnd: HWND) {
     let _ = unsafe { KillTimer(Some(hwnd), TIMER_TICK_ID) };
     // SAFETY: read the state pointer before clearing user data so WM_DESTROY during
     // DestroyWindow cannot reach it.
-    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState };
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<AppState> };
     // SAFETY: clear user data first; state_mut now returns None.
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
     if !state_ptr.is_null() {
-        // SAFETY: `state_ptr` is the Box<AppState> allocated in create_hidden_window
-        // and is dropped exactly once here, while `hwnd` is still valid so the
-        // tray icon can be removed. TrayIcon, ForegroundWatcher and
-        // SessionNotifications release their OS resources in their Drop impls.
+        // SAFETY: `state_ptr` is the Box<RefCell<AppState>> allocated in
+        // create_hidden_window and is dropped exactly once here, while `hwnd` is
+        // still valid so the tray icon can be removed. TrayIcon, ForegroundWatcher
+        // and SessionNotifications release their OS resources in Drop impls.
         drop(unsafe { Box::from_raw(state_ptr) });
     }
     // SAFETY: destroys the hidden window created in create_hidden_window.
     let _ = unsafe { DestroyWindow(hwnd) };
 }
 
-fn create_hidden_window(state: Box<AppState>) -> Result<HWND, String> {
+fn create_hidden_window(state: Box<RefCell<AppState>>) -> Result<HWND, String> {
     let state_ptr = Box::into_raw(state);
     // SAFETY: GetModuleHandleW(None) returns the handle of this executable.
     let module = match unsafe { GetModuleHandleW(None) } {
@@ -425,11 +475,23 @@ fn last_error_string(context: &str) -> String {
     format!("{context}: {} (0x{:08X})", err.message(), err.code().0)
 }
 
+/// Tries to mutably borrow a state cell; `None` while it is already borrowed.
+fn try_borrow_state(cell: &RefCell<AppState>) -> Option<RefMut<'_, AppState>> {
+    cell.try_borrow_mut().ok()
+}
+
 /// Borrows the state attached to the window. Only called on the window's thread.
-fn state_mut(hwnd: HWND) -> Option<&'static mut AppState> {
-    // SAFETY: GWLP_USERDATA holds the live Box<AppState> pointer stored in
-    // WM_NCCREATE and cleared in teardown before the Box is dropped.
-    unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState).as_mut() }
+/// Returns `None` while the cell is already borrowed, which happens when a
+/// modal Win32 loop (tray menu, confirmation dialog) dispatches messages
+/// re-entrantly to this window.
+fn state_mut(hwnd: HWND) -> Option<RefMut<'static, AppState>> {
+    // SAFETY: GWLP_USERDATA holds the live Box<RefCell<AppState>> pointer stored
+    // in WM_NCCREATE and cleared in teardown before the Box is dropped. RefCell
+    // enforces at runtime that at most one mutable borrow exists, so the shared
+    // reference never aliases `&mut AppState`.
+    let cell =
+        unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<AppState>).as_ref()? };
+    try_borrow_state(cell)
 }
 
 fn default_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -440,22 +502,35 @@ fn default_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         // SAFETY: for WM_NCCREATE, lParam is a valid CREATESTRUCTW whose
-        // lpCreateParams is the Box<AppState> pointer passed to CreateWindowExW.
+        // lpCreateParams is the Box<RefCell<AppState>> pointer passed to
+        // CreateWindowExW. No borrow exists yet during creation.
         unsafe {
             let create = &*(lparam.0 as *const CREATESTRUCTW);
-            let state_ptr = create.lpCreateParams as *mut AppState;
+            let state_ptr = create.lpCreateParams as *mut RefCell<AppState>;
             if !state_ptr.is_null() {
-                (*state_ptr).hwnd = hwnd;
+                if let Ok(mut state) = (*state_ptr).try_borrow_mut() {
+                    state.hwnd = hwnd;
+                }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
     }
 
-    let Some(state) = state_mut(hwnd) else {
-        return default_window_proc(hwnd, msg, wparam, lparam);
+    let Some(mut guard) = state_mut(hwnd) else {
+        // No state attached yet/any more, or a re-entrant message dispatched
+        // while a handler holds the state across a modal Win32 loop
+        // (TrackPopupMenu, MessageBoxW). Never touch state in that case.
+        return match msg {
+            WM_TIMER | WM_CLOSE => LRESULT(0),
+            WM_DESTROY => {
+                quit(0);
+                LRESULT(0)
+            }
+            _ => default_window_proc(hwnd, msg, wparam, lparam),
+        };
     };
-    handle_message(state, msg, wparam, lparam)
+    handle_message(&mut guard, msg, wparam, lparam)
 }
 
 fn handle_message(state: &mut AppState, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -554,6 +629,7 @@ fn tick(state: &mut AppState, now: Instant) {
     if let Some(snapshot) = snapshot {
         set_foreground(state, snapshot);
     }
+    refresh_meeting(state);
     refresh_activity(state);
     refresh_tray(state);
 
@@ -625,18 +701,27 @@ fn tick_runtime(state: &mut AppState, now: Instant) {
     let can_show = allowed && state.active_card.is_none();
 
     // At most one effect per tick. A new effect supersedes any older pending one.
+    // Warning80/FiveMinLeft go to the generic notification channel and never
+    // open a card; if the notification cannot be shown they are deferred once
+    // and dropped on the next failed attempt instead of retrying forever.
     if let Some(effect) = effects.into_iter().next() {
         state.pending = None;
         if can_show {
-            show_effect(state, &effect, now);
+            if !deliver_effect(state, &effect, now) {
+                defer(&mut state.pending, effect, now);
+                log_line(state, "nudge deferred (notification unavailable)");
+            }
         } else {
             defer(&mut state.pending, effect, now);
             log_line(state, "nudge deferred");
         }
     } else {
         expire_pending(&mut state.pending, now);
-        if can_show && let Some(effect) = take_live(&mut state.pending, now) {
-            show_effect(state, &effect, now);
+        if can_show
+            && let Some(effect) = take_live(&mut state.pending, now)
+            && !deliver_effect(state, &effect, now)
+        {
+            log_line(state, "nudge dropped (notification unavailable)");
         }
     }
 
@@ -685,6 +770,63 @@ fn show_gate(state: &AppState) -> ShowGate {
             .foreground
             .as_ref()
             .is_some_and(|app| app.is_fullscreen),
+        meeting_active: state.activity.meeting_active,
+    }
+}
+
+/// Applies a terminal card event to `runtime` and returns `(log line, rule
+/// whose pending effect is dropped, drop all pending)`. A refused snooze
+/// (daily cap already used) is logged and does not record `Action::Snoozed`.
+fn apply_card_event(
+    runtime: &mut Runtime,
+    event: &CardEvent,
+    rule_id: &str,
+    wall: Now,
+    latency_ms: u32,
+) -> (String, Option<String>, bool) {
+    match event {
+        CardEvent::Button(id) => match id.as_str() {
+            BTN_BACK_TO_IT => {
+                runtime
+                    .engine_mut()
+                    .record_action(rule_id, Action::BackToIt);
+                ("card action=back_to_it".to_owned(), None, false)
+            }
+            BTN_FIVE_MORE => {
+                if runtime.engine_mut().snooze(rule_id, 5, wall) {
+                    runtime.engine_mut().record_action(rule_id, Action::Snoozed);
+                    (
+                        "card action=five_more".to_owned(),
+                        Some(rule_id.to_owned()),
+                        false,
+                    )
+                } else {
+                    ("snooze refused".to_owned(), None, false)
+                }
+            }
+            BTN_DONE => {
+                runtime
+                    .engine_mut()
+                    .record_action(rule_id, Action::DoneForToday);
+                ("card action=done".to_owned(), None, true)
+            }
+            _ => ("card action=unknown".to_owned(), None, false),
+        },
+        CardEvent::Dismissed | CardEvent::TimedOut => {
+            let code = if matches!(event, CardEvent::Dismissed) {
+                "dismissed"
+            } else {
+                "timed_out"
+            };
+            runtime
+                .engine_mut()
+                .record_dismiss(rule_id, latency_ms, wall);
+            (
+                format!("card outcome={code} latency_ms={latency_ms}"),
+                None,
+                false,
+            )
+        }
     }
 }
 
@@ -729,45 +871,7 @@ fn poll_card(state: &mut AppState, wall: Now, now: Instant) {
         let Some(runtime) = state.runtime.as_mut() else {
             return;
         };
-        let outcome = match event {
-            CardEvent::Button(id) => match id.as_str() {
-                BTN_BACK_TO_IT => {
-                    runtime
-                        .engine_mut()
-                        .record_action(&rule_id, Action::BackToIt);
-                    ("card action=back_to_it".to_owned(), None, false)
-                }
-                BTN_FIVE_MORE => {
-                    runtime.engine_mut().snooze(&rule_id, 5, wall);
-                    runtime
-                        .engine_mut()
-                        .record_action(&rule_id, Action::Snoozed);
-                    ("card action=five_more".to_owned(), Some(rule_id), false)
-                }
-                BTN_DONE => {
-                    runtime
-                        .engine_mut()
-                        .record_action(&rule_id, Action::DoneForToday);
-                    ("card action=done".to_owned(), None, true)
-                }
-                _ => ("card action=unknown".to_owned(), None, false),
-            },
-            CardEvent::Dismissed | CardEvent::TimedOut => {
-                let code = if matches!(event, CardEvent::Dismissed) {
-                    "dismissed"
-                } else {
-                    "timed_out"
-                };
-                runtime
-                    .engine_mut()
-                    .record_dismiss(&rule_id, latency_ms, wall);
-                (
-                    format!("card outcome={code} latency_ms={latency_ms}"),
-                    None,
-                    false,
-                )
-            }
-        };
+        let outcome = apply_card_event(runtime, &event, &rule_id, wall, latency_ms);
         runtime.mark_dirty();
         outcome
     };
@@ -786,23 +890,61 @@ fn poll_card(state: &mut AppState, wall: Now, now: Instant) {
     log_line(state, &line);
 }
 
+/// Delivers `effect` on its trigger's channel. Returns `false` only when a
+/// generic notification could not be shown, so the caller can defer it; card
+/// delivery keeps its original best-effort behavior (log on failure only).
+fn deliver_effect(state: &mut AppState, effect: &Effect, now: Instant) -> bool {
+    match delivery_channel(effect.trigger) {
+        DeliveryChannel::GenericNotification => show_generic_notification(state, effect),
+        DeliveryChannel::Card => {
+            show_effect_card(state, effect, now);
+            true
+        }
+    }
+}
+
+/// Shows the target-free tray balloon for a warning trigger and logs it.
+/// Returns `false` when the tray is missing or the shell rejects the balloon.
+fn show_generic_notification(state: &mut AppState, effect: &Effect) -> bool {
+    let Some(content) = generic_notification_content(effect.trigger) else {
+        return false;
+    };
+    let shown = match state.tray.as_mut() {
+        Some(tray) => tray.show_balloon(&content.title, &content.body),
+        None => false,
+    };
+    if shown {
+        let line = format!(
+            "nudge notified rule={} trigger={} level={}",
+            effect.rule_id,
+            trigger_code(effect.trigger),
+            effect.level
+        );
+        log_line(state, &line);
+    }
+    shown
+}
+
 /// Shows the card for `effect` using the current rule status for usage stats.
-fn show_effect(state: &mut AppState, effect: &Effect, now: Instant) {
+fn show_effect_card(state: &mut AppState, effect: &Effect, now: Instant) {
     let spec = match state.runtime.as_ref() {
         Some(runtime) => {
             let config = runtime.engine().config();
             let label = rule_label(config, &effect.rule_id);
-            let (used, limit) = runtime
+            let (used, limit, allow_snooze) = runtime
                 .engine()
                 .rule_status_for(&effect.rule_id)
-                .map_or((0, 1), |status| (status.usage_sec, status.limit_sec));
-            card_spec(card_content(
-                effect.trigger,
-                effect.level,
-                &label,
-                used,
-                limit,
-            ))
+                .map_or((0, 1, true), |status| {
+                    (
+                        status.usage_sec,
+                        status.limit_sec,
+                        snooze_allowed(status.snoozes_used),
+                    )
+                });
+            card_spec(
+                card_content(effect.trigger, effect.level, &label, used, limit),
+                allow_snooze,
+            )
         }
         None => return,
     };
@@ -854,6 +996,18 @@ fn set_foreground(state: &mut AppState, snapshot: AppSnapshot) {
     if state.activity.foreground.as_ref() == Some(&snapshot) {
         return;
     }
+    // A different foreground exe invalidates any focused browser observation:
+    // the previous browser's fresh domain must never be attributed to another
+    // browser (e.g. Firefox, which has no companion).
+    let exe_changed = state
+        .activity
+        .foreground
+        .as_ref()
+        .is_some_and(|previous| previous.exe != snapshot.exe);
+    if exe_changed && let Some(ext) = state.ext.as_ref() {
+        let mut ext = bridge::lock(ext);
+        bridge::clear_focused_observation(&mut ext);
+    }
     if state.log.enabled() {
         // Titles are untrusted in-memory data: only log whether one exists.
         let detail = format!(
@@ -869,17 +1023,26 @@ fn set_foreground(state: &mut AppState, snapshot: AppSnapshot) {
     state.activity.foreground = Some(snapshot);
 }
 
+/// Samples running conferencing processes once per tick/startup.
+fn refresh_meeting(state: &mut AppState) {
+    state.activity.meeting_active = meeting::meeting_app_running();
+}
+
 /// Recomputes idle seconds, QUNS state and the activity flag.
 fn refresh_activity(state: &mut AppState) {
     let idle_seconds = idle::idle_seconds();
     let notification_state = session::user_notification_state().ok();
+    let idle_threshold_seconds = configured_idle_threshold(state);
     let active = is_user_active(
         state.is_paused(),
         state.suspended,
         state.locked,
         state.session_active,
         notification_state,
-        idle_seconds,
+        IdleSample {
+            seconds: idle_seconds,
+            threshold_seconds: idle_threshold_seconds,
+        },
         state.activity.foreground.is_some(),
     );
     state.activity.idle_seconds = idle_seconds;
@@ -937,6 +1100,8 @@ fn on_tray_message(state: &mut AppState, lparam: LPARAM) {
     };
     // The popup runs with TPM_RETURNCMD, so the chosen command id comes back
     // directly; WM_COMMAND from any other menu source uses the same dispatch.
+    // TrackPopupMenu runs a modal loop while this handler holds the state
+    // borrow; wndproc turns away re-entrant messages via the RefCell.
     let command = tray.show_menu(state.is_paused(), autostart_enabled);
     handle_menu_command(state, command);
 }
@@ -951,6 +1116,8 @@ fn handle_menu_command(state: &mut AppState, command: u32) {
         tray::MENU_AUTOSTART => toggle_autostart(state),
         tray::MENU_NUDGE_NOW => nudge_me_now(state),
         tray::MENU_STOP_TODAY => stop_for_today(state),
+        tray::MENU_EXPORT_DATA => export_data(state),
+        tray::MENU_DELETE_DATA => delete_all_data(state),
         tray::MENU_EXIT => exit_app(state),
         _ => {}
     }
@@ -1084,7 +1251,7 @@ fn reload_config(state: &mut AppState) {
         Ok(()) => (true, "config reloaded".to_owned()),
         Err(err) => (
             false,
-            format!("config reload failed ({}): {}", err.label, err.detail),
+            format!("config reload failed: {}", err.log_summary()),
         ),
     };
     log_line(state, &line);
@@ -1112,6 +1279,101 @@ fn open_config_folder(state: &mut AppState) {
     match open_folder(&paths.root) {
         Ok(()) => log_line(state, "config folder opened"),
         Err(err) => log_line(state, &format!("open config folder failed: {err}")),
+    }
+}
+
+/// Confirmation text for "Export data…": states plainly that the export is
+/// unencrypted and names the destination file.
+fn export_confirm_text(path: &Path) -> String {
+    format!(
+        "Export writes plaintext usage data (rule ids, usage seconds and snapshots; no URLs or titles) to:\n{}\n\nAnyone who can read this file can see it. Continue?",
+        path.display()
+    )
+}
+
+/// Warning Yes/No dialog (default No) owned by our hidden window.
+fn confirm_warning(hwnd: HWND, title: &str, text: &str) -> bool {
+    let text_wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    // MessageBoxW runs a modal loop on this thread while the caller holds the
+    // RefCell state borrow; re-entrant wndproc messages are turned away.
+    // SAFETY: both wide buffers are NUL-terminated UTF-16 and outlive the call;
+    // `hwnd` is our live hidden window.
+    let result = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(text_wide.as_ptr()),
+            PCWSTR(title_wide.as_ptr()),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    result == IDYES
+}
+
+/// "Export data…": confirm the plaintext warning, then write `<root>/export.json`.
+fn export_data(state: &mut AppState) {
+    let Some(runtime) = state.runtime.as_ref() else {
+        log_line(state, "export skipped (no runtime)");
+        return;
+    };
+    let path = runtime.export_path();
+    let text = export_confirm_text(&path);
+    if !confirm_warning(state.hwnd, "Export data", &text) {
+        log_line(state, "export cancelled");
+        return;
+    }
+    let result = match state.runtime.as_ref() {
+        Some(runtime) => runtime.export_data(),
+        None => return,
+    };
+    match result {
+        Ok(written) => {
+            log_line(state, &format!("data exported to {}", written.display()));
+            if let Some(tray) = state.tray.as_mut() {
+                let text = format!("Data exported to {}", written.display());
+                tray.show_balloon("StillOnTask", &text);
+            }
+        }
+        Err(err) => {
+            log_line(state, &format!("data export failed: {err}"));
+            if let Some(tray) = state.tray.as_mut() {
+                tray.show_balloon("StillOnTask", "Export failed");
+            }
+        }
+    }
+}
+
+/// "Delete all data…": confirm, reset the encrypted store and engine, and
+/// report the outcome. The config file is never modified.
+fn delete_all_data(state: &mut AppState) {
+    if state.runtime.is_none() {
+        log_line(state, "delete skipped (no runtime)");
+        return;
+    }
+    if !confirm_warning(state.hwnd, "Delete all data", DELETE_CONFIRM_TEXT) {
+        log_line(state, "delete cancelled");
+        return;
+    }
+    let result = match state.runtime.as_mut() {
+        Some(runtime) => runtime.reset_data(),
+        None => return,
+    };
+    match result {
+        Ok(()) => {
+            state.pending = None;
+            state.active_card = None;
+            refresh_today(state, Instant::now());
+            log_line(state, "data deleted");
+            if let Some(tray) = state.tray.as_mut() {
+                tray.show_balloon("StillOnTask", "All data deleted.");
+            }
+        }
+        Err(err) => {
+            log_line(state, &format!("data delete failed: {err}"));
+            if let Some(tray) = state.tray.as_mut() {
+                tray.show_balloon("StillOnTask", "Delete failed");
+            }
+        }
     }
 }
 
@@ -1328,6 +1590,31 @@ fn log_tick(state: &AppState) {
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
+    fn active(
+        paused: bool,
+        suspended: bool,
+        locked: bool,
+        session_active: bool,
+        notification_state: Option<NotificationState>,
+        idle_seconds: u64,
+        threshold_seconds: u64,
+        has_foreground: bool,
+    ) -> bool {
+        is_user_active(
+            paused,
+            suspended,
+            locked,
+            session_active,
+            notification_state,
+            IdleSample {
+                seconds: idle_seconds,
+                threshold_seconds,
+            },
+            has_foreground,
+        )
+    }
+
     #[test]
     fn pause_toggle_is_one_hour_and_resumes_on_second_toggle() {
         let now = Instant::now();
@@ -1339,29 +1626,24 @@ mod tests {
     #[test]
     fn active_requires_all_gates_open() {
         let quns_ok = Some(NotificationState::AcceptsNotifications);
-        assert!(is_user_active(false, false, false, true, quns_ok, 0, true));
-        assert!(is_user_active(false, false, false, true, None, 59, true));
+        assert!(active(false, false, false, true, quns_ok, 0, 60, true));
+        assert!(active(false, false, false, true, None, 59, 60, true));
 
         // Each single blocker turns activity off.
-        assert!(!is_user_active(true, false, false, true, quns_ok, 0, true));
-        assert!(!is_user_active(false, true, false, true, quns_ok, 0, true));
-        assert!(!is_user_active(false, false, true, true, quns_ok, 0, true));
-        assert!(!is_user_active(
-            false, false, false, false, quns_ok, 0, true
-        ));
-        assert!(!is_user_active(
-            false, false, false, true, quns_ok, 60, true
-        ));
-        assert!(!is_user_active(
-            false, false, false, true, quns_ok, 0, false
-        ));
-        assert!(!is_user_active(
+        assert!(!active(true, false, false, true, quns_ok, 0, 60, true));
+        assert!(!active(false, true, false, true, quns_ok, 0, 60, true));
+        assert!(!active(false, false, true, true, quns_ok, 0, 60, true));
+        assert!(!active(false, false, false, false, quns_ok, 0, 60, true));
+        assert!(!active(false, false, false, true, quns_ok, 60, 60, true));
+        assert!(!active(false, false, false, true, quns_ok, 0, 60, false));
+        assert!(!active(
             false,
             false,
             false,
             true,
             Some(NotificationState::NotPresent),
             0,
+            60,
             true
         ));
     }
@@ -1377,25 +1659,140 @@ mod tests {
             NotificationState::QuietTime,
             NotificationState::App,
         ] {
-            assert!(is_user_active(
-                false,
-                false,
-                false,
-                true,
-                Some(state),
-                5,
-                true
-            ));
+            assert!(active(false, false, false, true, Some(state), 5, 60, true));
         }
         // QUNS_NOT_PRESENT (lock screen, screensaver, inactive session) is not active.
-        assert!(!is_user_active(
+        assert!(!active(
             false,
             false,
             false,
             true,
             Some(NotificationState::NotPresent),
             0,
+            60,
             true
         ));
+    }
+
+    #[test]
+    fn idle_threshold_is_taken_from_config() {
+        let quns = Some(NotificationState::AcceptsNotifications);
+        // A 15 s threshold goes idle at 15 s instead of the old hard-coded 60 s.
+        assert!(active(false, false, false, true, quns, 14, 15, true));
+        assert!(!active(false, false, false, true, quns, 15, 15, true));
+        // A 300 s threshold stays active well past 60 s.
+        assert!(active(false, false, false, true, quns, 299, 300, true));
+        assert!(!active(false, false, false, true, quns, 300, 300, true));
+    }
+
+    #[test]
+    fn configured_idle_threshold_uses_runtime_config_or_default() {
+        let mut state = AppState::new(Logger::default(), None);
+        assert_eq!(
+            configured_idle_threshold(&state),
+            DEFAULT_IDLE_THRESHOLD_SECONDS
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::from_local_app_data(dir.path());
+        std::fs::create_dir_all(&paths.root).expect("mkdir");
+        std::fs::write(
+            &paths.config,
+            "schema = 1\n[app]\nidle_threshold_sec = 15\n",
+        )
+        .expect("config");
+        let (runtime, _) = Runtime::open(paths);
+        assert!(runtime.config_error().is_none());
+        state.runtime = Some(runtime);
+        assert_eq!(configured_idle_threshold(&state), 15);
+    }
+
+    #[test]
+    fn state_cell_rejects_reentrant_borrow_while_held() {
+        let cell = RefCell::new(AppState::new(Logger::default(), None));
+        let held = try_borrow_state(&cell).expect("first borrow");
+        assert!(
+            try_borrow_state(&cell).is_none(),
+            "re-entrant borrow must be rejected, not alias"
+        );
+        drop(held);
+        assert!(try_borrow_state(&cell).is_some());
+    }
+
+    #[test]
+    fn refused_snooze_is_logged_and_not_recorded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::from_local_app_data(dir.path());
+        paths::ensure_default_config(&paths).expect("config");
+        let (mut rt, _) = Runtime::open(paths);
+        let wall = Now::at(2026, 1, 12, 10, 0, 0);
+        let five_more = CardEvent::Button(BTN_FIVE_MORE.to_owned());
+
+        for _ in 0..2 {
+            let granted = apply_card_event(&mut rt, &five_more, "social-30", wall, 0);
+            assert_eq!(granted.0, "card action=five_more");
+            assert_eq!(granted.1.as_deref(), Some("social-30"));
+            assert!(!granted.2);
+        }
+        let status = rt
+            .engine()
+            .rule_status_for("social-30")
+            .expect("rule status");
+        assert_eq!(status.snoozes_used, 2);
+
+        // Third snooze is refused: logged, no Snoozed action recorded, no drop.
+        let refused = apply_card_event(&mut rt, &five_more, "social-30", wall, 0);
+        assert_eq!(refused.0, "snooze refused");
+        assert_eq!(refused.1, None);
+        assert!(!refused.2);
+        let status = rt
+            .engine()
+            .rule_status_for("social-30")
+            .expect("rule status");
+        assert_eq!(status.snoozes_used, 2);
+
+        // Other actions continue to work.
+        let done = apply_card_event(
+            &mut rt,
+            &CardEvent::Button(BTN_DONE.to_owned()),
+            "social-30",
+            wall,
+            0,
+        );
+        assert_eq!(done.0, "card action=done");
+        assert!(done.2);
+    }
+
+    #[test]
+    fn data_dialogs_and_first_run_tip_explain_scope_without_target_names() {
+        let path = Path::new(r"C:\Users\Ada\AppData\Local\StillOnTask\export.json");
+        let export = export_confirm_text(path);
+        for needle in [
+            "plaintext",
+            "rule ids",
+            "usage seconds",
+            "snapshots",
+            "no URLs or titles",
+            r"C:\Users\Ada\AppData\Local\StillOnTask\export.json",
+        ] {
+            assert!(export.contains(needle), "missing {needle:?}: {export}");
+        }
+        for needle in [
+            "Delete all StillOnTask usage history and encryption keys?",
+            "This cannot be undone.",
+            "Your config.toml rules are kept.",
+        ] {
+            assert!(
+                DELETE_CONFIRM_TEXT.contains(needle),
+                "{DELETE_CONFIRM_TEXT}"
+            );
+        }
+        assert!(FIRST_RUN_TIP.contains("Left-click for Today"));
+        assert!(FIRST_RUN_TIP.encode_utf16().count() <= 255);
+        for forbidden in ["social-30", "video-45", "x.com", "youtube.com"] {
+            assert!(!export.contains(forbidden));
+            assert!(!DELETE_CONFIRM_TEXT.contains(forbidden));
+            assert!(!FIRST_RUN_TIP.contains(forbidden));
+        }
     }
 }

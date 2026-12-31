@@ -12,7 +12,7 @@
 //! client owns the shared site state; unfocused background browsers cannot
 //! clobber it. Log lines are code-only and never contain domains or payload text.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,8 +42,67 @@ const MIN_BIND_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BIND_BACKOFF: Duration = Duration::from_millis(500);
 /// Stack reserve for bridge threads; they only run shallow frame loops.
 const BRIDGE_STACK_BYTES: usize = 256 * 1024;
+/// Maximum concurrent verified client threads; extra connections are dropped.
+const MAX_CLIENT_THREADS: usize = 8;
+/// Minimum spacing between frames on one connection (the companion sends at
+/// most 10 frames/s plus heartbeats, so 20 ms is generous).
+const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(20);
 /// Monotonic connection id; 0 is never assigned.
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Bounded counter of running client threads.
+struct ClientSlots {
+    active: AtomicUsize,
+    max: usize,
+}
+
+/// One reserved client slot; releases the count on drop.
+struct ClientSlot(Arc<ClientSlots>);
+
+impl ClientSlots {
+    fn new(max: usize) -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// Reserves a slot, or returns `None` when `max` threads are already active.
+    fn try_acquire(self: &Arc<Self>) -> Option<ClientSlot> {
+        let mut current = self.active.load(Ordering::Relaxed);
+        loop {
+            if current >= self.max {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(ClientSlot(Arc::clone(self))),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Per-connection frame pacing: true when at least [`MIN_FRAME_INTERVAL`] has
+/// elapsed since the previous accepted frame.
+fn frame_allowed(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|previous| now.saturating_duration_since(previous) >= MIN_FRAME_INTERVAL)
+}
 
 /// Latest extension observation, shared between the bridge thread and the UI.
 #[derive(Debug, Clone, Default)]
@@ -106,6 +165,19 @@ fn release_connection(state: &mut ExtState, owner: &mut Option<u64>, conn_id: u6
     *owner = None;
     *state = ExtState::default();
     true
+}
+
+/// Clears the focused-tab observation while keeping the connection flag.
+///
+/// Called when the foreground executable changes so a fresh observation from
+/// one browser cannot be attributed to a different browser (for example
+/// Firefox, which has no companion) until that browser reports again.
+pub fn clear_focused_observation(state: &mut ExtState) {
+    state.domain = None;
+    state.reason = None;
+    state.focused = false;
+    state.audible = false;
+    state.received_at = None;
 }
 
 /// Case-insensitive check for the browser executables that can be attributed
@@ -175,63 +247,105 @@ fn pipe_name() -> Option<String> {
 }
 
 fn bridge_loop(name: &str, ext: &Arc<Mutex<ExtState>>, logger: &Logger) {
-    let mut bind_failure_logged = false;
-    let mut backoff = MIN_BIND_BACKOFF;
-    let hub = loop {
-        match PipeHub::bind(name) {
-            Ok(hub) => {
-                if bind_failure_logged {
-                    logger.line("bridge: pipe bound");
-                }
-                break hub;
-            }
-            Err(err) => {
-                if !bind_failure_logged {
-                    logger.line(&format!("bridge: bind failed ({})", pipe_error_kind(&err)));
-                    bind_failure_logged = true;
-                }
-                thread::sleep(backoff);
-                backoff = (backoff * 2).min(MAX_BIND_BACKOFF);
-            }
-        }
-    };
     let owner = Arc::new(Mutex::new(None::<u64>));
+    let slots = Arc::new(ClientSlots::new(MAX_CLIENT_THREADS));
+    let mut bind_failure_logged = false;
+    let mut client_limit_logged = false;
+    let mut backoff = MIN_BIND_BACKOFF;
+
     loop {
-        match hub.accept() {
-            Ok(client) => {
-                let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-                let client_ext = Arc::clone(ext);
-                let client_owner = Arc::clone(&owner);
-                let client_logger = logger.clone();
-                let spawned = thread::Builder::new()
-                    .name("sot-bridge-client".to_owned())
-                    .stack_size(BRIDGE_STACK_BYTES)
-                    .spawn(move || {
-                        serve_client(&client, &client_ext, &client_logger, conn_id, &client_owner);
-                        let cleared = {
-                            let mut state = lock(&client_ext);
-                            let mut own = lock_owner(&client_owner);
-                            release_connection(&mut state, &mut own, conn_id)
-                        };
-                        if cleared {
-                            client_logger.line("bridge: disconnected");
-                        } else {
-                            client_logger.line("bridge: client disconnected");
-                        }
-                    });
-                if spawned.is_err() {
-                    logger.line("bridge: client thread spawn failed");
+        // Bind (or re-bind after a broken hub) with capped backoff.
+        let hub = loop {
+            match PipeHub::bind(name) {
+                Ok(hub) => {
+                    if bind_failure_logged {
+                        logger.line("bridge: pipe bound");
+                    }
+                    bind_failure_logged = false;
+                    break hub;
+                }
+                Err(err) => {
+                    if !bind_failure_logged {
+                        logger.line(&format!("bridge: bind failed ({})", pipe_error_kind(&err)));
+                        bind_failure_logged = true;
+                    }
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(MAX_BIND_BACKOFF);
                 }
             }
-            Err(PipeError::Closed) => break,
-            Err(err) => {
-                logger.line(&format!(
-                    "bridge: accept failed ({})",
-                    pipe_error_kind(&err)
-                ));
-                thread::sleep(MIN_BIND_BACKOFF);
+        };
+        backoff = MIN_BIND_BACKOFF;
+        let mut accept_failure_logged = false;
+
+        loop {
+            match hub.accept() {
+                Ok(client) => {
+                    accept_failure_logged = false;
+                    let Some(slot) = slots.try_acquire() else {
+                        // Over the client cap: closing the verified client drops
+                        // the pipe handle without spawning another thread.
+                        drop(client);
+                        if !client_limit_logged {
+                            logger.line("bridge: client limit reached; connection dropped");
+                            client_limit_logged = true;
+                        }
+                        continue;
+                    };
+                    client_limit_logged = false;
+                    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+                    let client_ext = Arc::clone(ext);
+                    let client_owner = Arc::clone(&owner);
+                    let client_logger = logger.clone();
+                    let spawned = thread::Builder::new()
+                        .name("sot-bridge-client".to_owned())
+                        .stack_size(BRIDGE_STACK_BYTES)
+                        .spawn(move || {
+                            let _slot = slot;
+                            serve_client(
+                                &client,
+                                &client_ext,
+                                &client_logger,
+                                conn_id,
+                                &client_owner,
+                            );
+                            let cleared = {
+                                let mut state = lock(&client_ext);
+                                let mut own = lock_owner(&client_owner);
+                                release_connection(&mut state, &mut own, conn_id)
+                            };
+                            if cleared {
+                                client_logger.line("bridge: disconnected");
+                            } else {
+                                client_logger.line("bridge: client disconnected");
+                            }
+                        });
+                    if spawned.is_err() {
+                        // The closure (and its slot) was dropped with the failure.
+                        logger.line("bridge: client thread spawn failed");
+                    }
+                }
+                Err(PipeError::Closed) => {
+                    // The hub can no longer listen (for example the next
+                    // listening instance could not be created). Drop it and
+                    // re-enter the bind-with-backoff loop instead of ending the
+                    // bridge thread for the rest of the process lifetime.
+                    logger.line("bridge: pipe closed; rebinding");
+                    break;
+                }
+                Err(err) => {
+                    if !accept_failure_logged {
+                        logger.line(&format!(
+                            "bridge: accept failed ({})",
+                            pipe_error_kind(&err)
+                        ));
+                        accept_failure_logged = true;
+                    }
+                    thread::sleep(MIN_BIND_BACKOFF);
+                }
             }
         }
+        // Brief pause before rebinding so a persistent failure cannot spin.
+        thread::sleep(MIN_BIND_BACKOFF);
     }
 }
 
@@ -267,24 +381,34 @@ fn serve_client(
     logger.line("bridge: client connected");
 
     let mut seqs = SeqGuard::new();
+    let mut last_frame: Option<Instant> = None;
     loop {
-        match read_message(client) {
-            Ok(Some(ClientMessage::Observation(obs))) => {
+        let message = match read_message(client) {
+            Ok(Some(message)) => message,
+            Ok(None) => break,
+            Err(err) => {
+                logger.line(&format!("bridge: read ended ({})", bridge_error_kind(&err)));
+                break;
+            }
+        };
+        let now = Instant::now();
+        if !frame_allowed(last_frame, now) {
+            logger.line("bridge: rate limit exceeded");
+            break;
+        }
+        last_frame = Some(now);
+        match message {
+            ClientMessage::Observation(obs) => {
                 if seqs.accept(obs.seq).is_err() {
                     logger.line("bridge: protocol error (sequence)");
                     break;
                 }
                 let mut state = lock(ext);
                 let mut own = lock_owner(owner);
-                apply_observation(&mut state, &mut own, conn_id, obs, Instant::now());
+                apply_observation(&mut state, &mut own, conn_id, obs, now);
             }
-            Ok(Some(ClientMessage::Hello(_))) => {
+            ClientMessage::Hello(_) => {
                 logger.line("bridge: protocol error (duplicate hello)");
-                break;
-            }
-            Ok(None) => break,
-            Err(err) => {
-                logger.line(&format!("bridge: read ended ({})", bridge_error_kind(&err)));
                 break;
             }
         }
@@ -491,6 +615,53 @@ mod tests {
         assert_eq!(state.domain, None);
         assert!(!state.focused && !state.audible);
         assert!(state.received_at.is_none());
+    }
+
+    #[test]
+    fn clearing_focused_observation_keeps_connection_flag() {
+        let now = Instant::now();
+        let mut state = ext_with(now, Some("x.com"), true, true, Duration::from_secs(1));
+        clear_focused_observation(&mut state);
+        assert!(state.connected, "connected flag must survive the clear");
+        assert!(!state.focused);
+        assert!(!state.audible);
+        assert_eq!(state.domain, None);
+        assert_eq!(state.reason, None);
+        assert_eq!(state.received_at, None);
+        assert_eq!(effective_site("chrome.exe", &state, now), None);
+        assert!(!effective_audible("chrome.exe", &state, now));
+    }
+
+    #[test]
+    fn client_slots_are_bounded_and_released_on_drop() {
+        let slots = Arc::new(ClientSlots::new(2));
+        let first = slots.try_acquire().expect("slot 1");
+        let second = slots.try_acquire().expect("slot 2");
+        assert_eq!(slots.active(), 2);
+        assert!(slots.try_acquire().is_none(), "third slot must be rejected");
+        drop(first);
+        let third = slots.try_acquire().expect("released slot");
+        assert_eq!(slots.active(), 2);
+        drop(second);
+        drop(third);
+        assert_eq!(slots.active(), 0);
+        assert!(slots.try_acquire().is_some());
+    }
+
+    #[test]
+    fn frame_pacing_enforces_minimum_spacing() {
+        let t0 = Instant::now();
+        assert!(frame_allowed(None, t0));
+        assert!(frame_allowed(Some(t0), t0 + MIN_FRAME_INTERVAL));
+        assert!(frame_allowed(
+            Some(t0),
+            t0 + MIN_FRAME_INTERVAL + Duration::from_millis(5)
+        ));
+        assert!(!frame_allowed(
+            Some(t0),
+            t0 + MIN_FRAME_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(!frame_allowed(Some(t0), t0));
     }
 
     #[test]

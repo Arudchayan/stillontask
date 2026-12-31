@@ -473,6 +473,29 @@ fn both_primary_and_backup_corrupt_yields_corrupt() {
 }
 
 #[test]
+fn unreadable_primary_is_io_error_and_keeps_key() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = EncryptedStore::open(dir.path(), &TestWrap::new(0x91)).expect("open");
+    store.save(&sample("v1")).expect("save");
+    drop(store);
+
+    // Replace the primary file with a directory so reading it fails with a real
+    // I/O error rather than "not found" or a decrypt failure.
+    fs::remove_file(dir.path().join(STATE_FILE)).expect("remove state.bin");
+    fs::create_dir(dir.path().join(STATE_FILE)).expect("dir at state.bin");
+
+    let reopened = EncryptedStore::open(dir.path(), &TestWrap::new(0x91)).expect("reopen");
+    match reopened.load::<State>() {
+        Err(StoreError::Io(_)) => {}
+        other => panic!("expected Io error, got {other:?}"),
+    }
+    assert!(
+        dir.path().join(KEY_FILE).exists(),
+        "transient read error must not be reported as corruption"
+    );
+}
+
+#[test]
 fn reset_removes_all_store_files_and_reopen_makes_new_key() {
     let dir = TempDir::new().expect("tempdir");
     let wrap1 = TestWrap::new(0x88);

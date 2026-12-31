@@ -1,0 +1,28 @@
+{
+  "name": "stillon-task-companion",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Monitoring-only StillOnTask companion: reports the active tab's base domain to the StillOnTask desktop app over native messaging.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "wxt",
+    "build": "wxt build && node scripts/check-manifest.mjs",
+    "zip": "wxt zip",
+    "postinstall": "wxt prepare",
+    "typecheck": "wxt prepare && tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "tldts": "^7.6.10"
+  },
+  "devDependencies": {
+    "typescript": "~5.9.3",
+    "vitest": "^5.1.2",
+    "wxt": "^0.21.5"
+  }
+}

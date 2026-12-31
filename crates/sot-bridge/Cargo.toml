@@ -8,3 +8,21 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+# Pipes are Windows-only; the framing, protocol and naming helpers stay portable.
+# Overlapped I/O (so one endpoint can be read and written from two threads
+# without deadlocking) pulls in two more Win32 feature gates: `Win32_System_IO`
+# for OVERLAPPED/GetOverlappedResult and `Win32_System_Threading` for
+# CreateEventW. No extra crates are added.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

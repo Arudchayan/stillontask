@@ -1,0 +1,41 @@
+# StillOnTask configuration (schema 1) - slim alpha example.
+# "Social 30 min/day" plus a weekday video budget and a Discord budget.
+
+schema = 1
+
+[app]
+reset_hour = 4
+idle_threshold_sec = 60
+level = 1
+
+[app.quiet_hours]
+start = "22:30"
+end = "07:00"
+max_level = 1
+
+[groups.social]
+domains = ["x.com", "twitter.com", "reddit.com", "instagram.com"]
+
+[groups.video]
+domains = ["youtube.com", "netflix.com", "twitch.tv"]
+
+[[rules]]
+id = "social_30"
+target = { kind = "group", name = "social" }
+daily_limit_sec = 1800
+level = 1
+ceiling = 2
+escalate_on_reopen = true
+
+[[rules]]
+id = "video_45_weekdays"
+target = { kind = "group", name = "video" }
+daily_limit_sec = 2700
+weekdays = ["mon", "tue", "wed", "thu", "fri"]
+level = 2
+
+[[rules]]
+id = "discord_20"
+target = { kind = "app", exe = "discord.exe" }
+daily_limit_sec = 1200
+enabled = true

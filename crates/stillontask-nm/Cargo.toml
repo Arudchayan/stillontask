@@ -7,4 +7,18 @@ authors.workspace = true
 repository.workspace = true
 publish = false
 
+[[bin]]
+name = "stillontask-nm"
+path = "src/main.rs"
+
 [dependencies]
+sot-bridge = { path = "../sot-bridge" }
+
+# Only the current-user SID lookup needs Win32 directly; pipe I/O lives in sot-bridge.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }

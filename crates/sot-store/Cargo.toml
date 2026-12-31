@@ -8,3 +8,13 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+getrandom = "0.4"
+serde = "1"
+serde_json = "1"
+thiserror = "2"
+zeroize = "1"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"

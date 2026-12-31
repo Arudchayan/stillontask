@@ -131,6 +131,8 @@ struct AppState {
     settings: Option<SettingsHandle>,
     /// Set by the Settings save callback; drained on the next tick to reload.
     settings_flag: Arc<AtomicBool>,
+    /// When the meeting-app guard last enumerated processes (throttled, lazy).
+    meeting_checked_at: Option<Instant>,
 }
 
 impl AppState {
@@ -168,6 +170,7 @@ impl AppState {
             today: None,
             settings: None,
             settings_flag: Arc::new(AtomicBool::new(false)),
+            meeting_checked_at: None,
         }
     }
 
@@ -330,7 +333,6 @@ fn configure(hwnd: HWND) {
     if let Some(snapshot) = state.resolver.resolve() {
         set_foreground(state, snapshot);
     }
-    refresh_meeting(state);
     refresh_activity(state);
     refresh_tray(state);
 
@@ -637,7 +639,6 @@ fn tick(state: &mut AppState, now: Instant) {
     if let Some(snapshot) = snapshot {
         set_foreground(state, snapshot);
     }
-    refresh_meeting(state);
     refresh_activity(state);
     refresh_tray(state);
 
@@ -700,6 +701,14 @@ fn tick_runtime(state: &mut AppState, now: Instant) {
         }
         None => Vec::new(),
     };
+
+    // The meeting-app guard is only consulted when an effect is due, something
+    // is pending, or a card is visible — and at most once per
+    // MEETING_SAMPLE_INTERVAL. Enumerating processes every tick costs roughly
+    // 1% of a core on a busy desktop for no benefit when nothing is showing.
+    if !effects.is_empty() || state.pending.is_some() || state.active_card.is_some() {
+        refresh_meeting(state, now);
+    }
 
     // Never leave a card up while a suppressor is active.
     let gate = show_gate(state);
@@ -1033,9 +1042,20 @@ fn set_foreground(state: &mut AppState, snapshot: AppSnapshot) {
     state.activity.foreground = Some(snapshot);
 }
 
-/// Samples running conferencing processes once per tick/startup.
-fn refresh_meeting(state: &mut AppState) {
-    state.activity.meeting_active = meeting::meeting_app_running();
+/// How often the lazy meeting-app guard may enumerate processes.
+const MEETING_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Samples running conferencing processes, lazily and throttled.
+fn refresh_meeting(state: &mut AppState, now: Instant) {
+    if should_sample_meeting(now, state.meeting_checked_at) {
+        state.activity.meeting_active = meeting::meeting_app_running();
+        state.meeting_checked_at = Some(now);
+    }
+}
+
+/// Whether the meeting-app guard is due for a fresh process snapshot.
+fn should_sample_meeting(now: Instant, last: Option<Instant>) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= MEETING_SAMPLE_INTERVAL)
 }
 
 /// Recomputes idle seconds, QUNS state and the activity flag.
@@ -1701,6 +1721,22 @@ fn log_tick(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meeting_guard_is_sampled_lazily_and_throttled() {
+        let t0 = Instant::now();
+        assert!(should_sample_meeting(t0, None));
+        assert!(!should_sample_meeting(
+            t0 + Duration::from_millis(1_999),
+            Some(t0)
+        ));
+        assert!(should_sample_meeting(t0 + Duration::from_secs(2), Some(t0)));
+        // A future timestamp saturates elapsed to zero: no extra sample.
+        assert!(!should_sample_meeting(
+            t0,
+            Some(t0 + Duration::from_secs(5))
+        ));
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn active(

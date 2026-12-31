@@ -46,6 +46,9 @@ SetCompressor /SOLID lzma
 !ifndef EXTENSION_ID
   !define EXTENSION_ID "gmhmgdaeinjaaajfejdjidgeclaemmjb"
 !endif
+!ifndef ICON_FILE
+  !define ICON_FILE "assets\logo\stillon-task.ico"
+!endif
 
 !define APP_NAME "StillOnTask"
 !define APP_EXE "stillontask.exe"
@@ -68,6 +71,12 @@ InstallDir "$LOCALAPPDATA\Programs\StillOnTask"
 InstallDirRegKey HKCU "${REG_SETTINGS}" "InstallDir"
 
 !define MUI_ABORTWARNING
+!if /FileExists "${ICON_FILE}"
+  Icon "${ICON_FILE}"
+  UninstallIcon "${ICON_FILE}"
+  !define MUI_ICON "${ICON_FILE}"
+  !define MUI_UNICON "${ICON_FILE}"
+!endif
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${SOURCE_DIR}\LICENSE"
 !insertmacro MUI_PAGE_DIRECTORY

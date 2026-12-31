@@ -1,0 +1,28 @@
+// StillOnTask executable resources: the Blood-rendered app icon and version info.
+1 ICON "../../assets/logo/stillon-task.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,0,1,0
+PRODUCTVERSION 0,0,1,0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Arudchayan"
+      VALUE "FileDescription", "StillOnTask - local-first attention monitor"
+      VALUE "FileVersion", "0.0.1"
+      VALUE "InternalName", "stillontask"
+      VALUE "LegalCopyright", "MIT License. Copyright (c) 2026 Arudchayan"
+      VALUE "OriginalFilename", "stillontask.exe"
+      VALUE "ProductName", "StillOnTask"
+      VALUE "ProductVersion", "0.0.1"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

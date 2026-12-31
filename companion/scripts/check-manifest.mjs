@@ -42,6 +42,17 @@ if (background?.service_worker !== 'background.js' || background?.type !== 'modu
 }
 if (manifest.action?.default_popup !== 'popup.html') problems.push('action.default_popup must be popup.html');
 
+// Brand icons: the Blood-rendered StillOnTask mark at 16/32/48/128 px.
+const iconSizes = ['16', '32', '48', '128'];
+for (const size of iconSizes) {
+  const rel = `icon/${size}.png`;
+  if (manifest.icons?.[size] !== rel) problems.push(`manifest.icons[${size}] must be ${rel}`);
+  if (manifest.action?.default_icon?.[size] !== rel && !(size === '128' && manifest.action?.default_icon === undefined)) {
+    if (size !== '128') problems.push(`action.default_icon[${size}] must be ${rel}`);
+  }
+  if (!existsSync(join(outDir, 'icon', `${size}.png`))) problems.push(`missing built icon icon/${size}.png`);
+}
+
 // Pinned extension ID: manifest.key must be the pinned public key and derive
 // the pinned Chromium ID (the same ID Chrome, Edge and Brave compute).
 const pinnedOrigin = `chrome-extension://${PINNED_EXTENSION_ID}/`;

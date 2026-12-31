@@ -47,8 +47,64 @@ const TIP_MAX_UNITS: usize = 127;
 const BALLOON_TITLE_MAX_UNITS: usize = 63;
 /// `NOTIFYICONDATAW::szInfo` holds 256 UTF-16 units including the terminator.
 const BALLOON_TEXT_MAX_UNITS: usize = 255;
-/// Offset of the single image inside the `.ico` container (6 + 16 header bytes).
-pub const ICON_IMAGE_OFFSET: usize = 22;
+/// The Blood-rendered StillOnTask mark as a multi-resolution `.ico`
+/// (16–256 px, 32 bpp with alpha). The same file is embedded as the exe icon.
+pub const LOGO_ICO: &[u8] = include_bytes!("../../../assets/logo/stillon-task.ico");
+
+fn le16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let s = bytes.get(offset..offset + 2)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn le32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let s = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// Picks the `.ico` entry closest to `target` pixels and returns its dimension
+/// plus the raw RT_ICON image bytes accepted by `CreateIconFromResourceEx`.
+///
+/// Prefers the smallest entry at or above `target` (crisp down-scaling), then
+/// the largest below it. Malformed containers or entries return `None`.
+pub fn ico_image_for_size(ico: &[u8], target: u32) -> Option<(u32, &[u8])> {
+    if le16(ico, 0)? != 0 || le16(ico, 2)? != 1 {
+        return None;
+    }
+    let count = le16(ico, 4)? as usize;
+    if count == 0 {
+        return None;
+    }
+    let directory_end = 6usize.checked_add(count.checked_mul(16)?)?;
+    if ico.len() < directory_end {
+        return None;
+    }
+    let mut smallest_ge: Option<(u32, &[u8])> = None;
+    let mut largest_le: Option<(u32, &[u8])> = None;
+    for index in 0..count {
+        let entry = 6 + index * 16;
+        let width = u32::from(ico[entry]);
+        let height = u32::from(ico[entry + 1]);
+        let dim = if width == 0 { 256 } else { width };
+        let hdim = if height == 0 { 256 } else { height };
+        if dim != hdim {
+            continue;
+        }
+        let size = le32(ico, entry + 8)? as usize;
+        let offset = le32(ico, entry + 12)? as usize;
+        let end = offset.checked_add(size)?;
+        if size == 0 || end > ico.len() {
+            continue;
+        }
+        let image = &ico[offset..end];
+        if dim >= target && smallest_ge.is_none_or(|(best, _)| dim < best) {
+            smallest_ge = Some((dim, image));
+        }
+        if dim <= target && largest_le.is_none_or(|(best, _)| dim > best) {
+            largest_le = Some((dim, image));
+        }
+    }
+    smallest_ge.or(largest_le)
+}
 
 /// Tooltip for the tray icon: `StillOnTask — <exe> · <site>` while a browser
 /// with a fresh, focused companion observation is in front; the paused variant
@@ -88,80 +144,6 @@ fn clamp_tip(text: String) -> String {
     String::from_utf16_lossy(&wide_units(&text, TIP_MAX_UNITS))
 }
 
-/// One pixel of the tray glyph as premultiplied BGRA.
-///
-/// The glyph is a dark disc with a white ring and center dot (a quiet target /
-/// eye mark): visible on both dark and light taskbars.
-fn glyph_pixel(x: usize, y: usize, size: f64) -> [u8; 4] {
-    let nx = (x as f64 + 0.5) / size * 2.0 - 1.0;
-    let ny = (y as f64 + 0.5) / size * 2.0 - 1.0;
-    let dist = (nx * nx + ny * ny).sqrt();
-    let pixel = 2.0 / size;
-    let coverage = |edge_distance: f64| (0.5 + edge_distance / pixel).clamp(0.0, 1.0);
-
-    let disc = coverage(0.94 - dist);
-    let ring = coverage(0.68 - dist) * coverage(dist - 0.50);
-    let dot = coverage(0.16 - dist);
-    let white = ring.max(dot);
-
-    let dark_weight = disc * (1.0 - white);
-    let alpha = white + dark_weight;
-    let red = 20.0 * dark_weight + 255.0 * white;
-    let green = 22.0 * dark_weight + 255.0 * white;
-    let blue = 28.0 * dark_weight + 255.0 * white;
-    [
-        blue.round().clamp(0.0, 255.0) as u8,
-        green.round().clamp(0.0, 255.0) as u8,
-        red.round().clamp(0.0, 255.0) as u8,
-        (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
-    ]
-}
-
-/// Builds a single-image `.ico` (32 bpp BGRA + AND mask, no PNG compression)
-/// that `CreateIconFromResourceEx` accepts.
-pub fn build_icon_ico(size: u32) -> Vec<u8> {
-    let size = size.clamp(8, 255);
-    let side = size as usize;
-    let xor_bytes = side * side * 4;
-    let mask_stride = side.div_ceil(32) * 4;
-    let and_bytes = mask_stride * side;
-    let image_bytes = 40 + xor_bytes + and_bytes;
-
-    let mut ico = Vec::with_capacity(22 + image_bytes);
-    // ICONDIR: reserved, type 1 (icon), one image.
-    ico.extend_from_slice(&0u16.to_le_bytes());
-    ico.extend_from_slice(&1u16.to_le_bytes());
-    ico.extend_from_slice(&1u16.to_le_bytes());
-    // ICONDIRENTRY.
-    ico.push(size as u8);
-    ico.push(size as u8);
-    ico.push(0);
-    ico.push(0);
-    ico.extend_from_slice(&1u16.to_le_bytes());
-    ico.extend_from_slice(&32u16.to_le_bytes());
-    ico.extend_from_slice(&(image_bytes as u32).to_le_bytes());
-    ico.extend_from_slice(&22u32.to_le_bytes());
-    // BITMAPINFOHEADER: height is doubled to cover XOR + AND masks.
-    ico.extend_from_slice(&40u32.to_le_bytes());
-    ico.extend_from_slice(&(size as i32).to_le_bytes());
-    ico.extend_from_slice(&((size as i32) * 2).to_le_bytes());
-    ico.extend_from_slice(&1u16.to_le_bytes());
-    ico.extend_from_slice(&32u16.to_le_bytes());
-    ico.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
-    ico.extend_from_slice(&((xor_bytes + and_bytes) as u32).to_le_bytes());
-    ico.extend_from_slice(&[0u8; 16]);
-
-    // XOR bitmap, bottom-up rows.
-    for y in (0..side).rev() {
-        for x in 0..side {
-            ico.extend_from_slice(&glyph_pixel(x, y, size as f64));
-        }
-    }
-    // AND mask: zeroed. The 32 bpp alpha channel defines transparency.
-    ico.resize(ico.len() + and_bytes, 0);
-    ico
-}
-
 fn system_icon_size() -> u32 {
     // SAFETY: GetSystemMetrics is a pure query for SM_CXSMICON.
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) };
@@ -186,17 +168,18 @@ impl TrayIcon {
     /// only if the icon resource itself cannot be created.
     pub fn new(hwnd: HWND) -> Option<Self> {
         let size = system_icon_size();
-        let ico = build_icon_ico(size);
-        // SAFETY: `&ico[ICON_IMAGE_OFFSET..]` is one RT_ICON image (BITMAPINFOHEADER
-        // + XOR bitmap + AND mask) as CreateIconFromResourceEx expects; version
-        // 0x00030000 (3.0) + 32 bpp selects alpha-blended icon semantics.
+        let (dim, image) = ico_image_for_size(LOGO_ICO, size)?;
+        // SAFETY: `image` is one RT_ICON image (DIB or PNG for 256 px) from the
+        // embedded .ico at the exact dimensions `dim`; CreateIconFromResourceEx
+        // copies it and returns an owned HICON; version 0x00030000 (3.0) + 32 bpp
+        // selects alpha-blended icon semantics.
         let icon = unsafe {
             CreateIconFromResourceEx(
-                &ico[ICON_IMAGE_OFFSET..],
+                image,
                 true,
                 0x0003_0000,
-                size as i32,
-                size as i32,
+                dim as i32,
+                dim as i32,
                 LR_DEFAULTCOLOR,
             )
         }
@@ -444,105 +427,77 @@ mod tests {
     }
 
     #[test]
-    fn ico_container_layout_is_consistent() {
-        for size in [16u32, 20, 24, 32] {
-            let ico = build_icon_ico(size);
-            let side = size as usize;
-            let xor_bytes = side * side * 4;
-            let mask_stride = side.div_ceil(32) * 4;
-            let image_bytes = 40 + xor_bytes + mask_stride * side;
-            assert_eq!(ico.len(), 22 + image_bytes, "size {size}");
-
-            assert_eq!(&ico[0..6], &[0, 0, 1, 0, 1, 0], "ICONDIR");
-            assert_eq!(ico[6], size as u8);
-            assert_eq!(ico[7], size as u8);
-            assert_eq!(u16::from_le_bytes([ico[10], ico[11]]), 1);
-            assert_eq!(u16::from_le_bytes([ico[12], ico[13]]), 32);
-            assert_eq!(
-                u32::from_le_bytes([ico[14], ico[15], ico[16], ico[17]]),
-                image_bytes as u32
-            );
-            assert_eq!(u32::from_le_bytes([ico[18], ico[19], ico[20], ico[21]]), 22);
-
-            let header = &ico[22..62];
-            assert_eq!(u32::from_le_bytes(header[0..4].try_into().unwrap()), 40);
-            assert_eq!(u32::from_le_bytes(header[4..8].try_into().unwrap()), size);
-            assert_eq!(
-                u32::from_le_bytes(header[8..12].try_into().unwrap()),
-                size * 2
-            );
-            assert_eq!(u16::from_le_bytes(header[12..14].try_into().unwrap()), 1);
-            assert_eq!(u16::from_le_bytes(header[14..16].try_into().unwrap()), 32);
-            assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 0);
-            assert_eq!(
-                u32::from_le_bytes(header[20..24].try_into().unwrap()),
-                (xor_bytes + mask_stride * side) as u32
+    fn embedded_logo_ico_has_expected_sizes_and_picks_nearest() {
+        assert_eq!(le16(LOGO_ICO, 0), Some(0));
+        assert_eq!(le16(LOGO_ICO, 2), Some(1));
+        let count = le16(LOGO_ICO, 4).expect("count") as usize;
+        let mut dims: Vec<u32> = (0..count)
+            .map(|i| {
+                let w = LOGO_ICO[6 + i * 16];
+                if w == 0 { 256 } else { u32::from(w) }
+            })
+            .collect();
+        dims.sort_unstable();
+        for expected in [16u32, 20, 24, 32, 40, 48, 64, 128, 256] {
+            assert!(
+                dims.contains(&expected),
+                "missing {expected}px, have {dims:?}"
             );
         }
+        // Exact matches win, above-target picks the smallest larger entry, and
+        // oversized requests fall back to the largest available entry.
+        assert_eq!(ico_image_for_size(LOGO_ICO, 16).map(|(d, _)| d), Some(16));
+        assert_eq!(ico_image_for_size(LOGO_ICO, 32).map(|(d, _)| d), Some(32));
+        assert_eq!(ico_image_for_size(LOGO_ICO, 45).map(|(d, _)| d), Some(48));
+        assert_eq!(ico_image_for_size(LOGO_ICO, 100).map(|(d, _)| d), Some(128));
+        assert_eq!(ico_image_for_size(LOGO_ICO, 300).map(|(d, _)| d), Some(256));
+        let (_, image) = ico_image_for_size(LOGO_ICO, 32).expect("32px image");
+        assert!(image.len() > 40);
     }
 
     #[test]
-    fn icon_glyph_has_transparent_center_dot_corners_and_ring() {
-        let ico = build_icon_ico(32);
-        let pixels = &ico[62..];
-        let pixel = |x: usize, y: usize| -> [u8; 4] {
-            // XOR rows are stored bottom-up.
-            let row = 31 - y;
-            let offset = (row * 32 + x) * 4;
-            [
-                pixels[offset],
-                pixels[offset + 1],
-                pixels[offset + 2],
-                pixels[offset + 3],
-            ]
-        };
-        // Corners are fully transparent.
-        assert_eq!(pixel(0, 0)[3], 0);
-        assert_eq!(pixel(31, 31)[3], 0);
-        // Center dot is opaque white.
-        let center = pixel(16, 16);
-        assert_eq!(center, [255, 255, 255, 255]);
-        // A point on the white ring (radius ~0.59 of half-size => ~9.4 px from center).
-        let ring = pixel(25, 16);
-        assert_eq!(ring, [255, 255, 255, 255]);
-        // A point inside the dark disc between center and ring (~5 px from center) is dark & opaque.
-        let dark = pixel(21, 16);
-        assert_eq!(dark[3], 255);
-        assert!(dark[0] < 60 && dark[1] < 60 && dark[2] < 60, "{dark:?}");
+    fn ico_parser_rejects_malformed_containers_without_panicking() {
+        assert_eq!(ico_image_for_size(&[], 16), None);
+        assert_eq!(ico_image_for_size(&[0, 0, 1, 0, 1, 0], 16), None);
+        // Wrong type (cursor, not icon).
+        let mut cursor = LOGO_ICO.to_vec();
+        cursor[2] = 2;
+        assert_eq!(ico_image_for_size(&cursor, 16), None);
+        // Truncated directory.
+        assert_eq!(ico_image_for_size(&LOGO_ICO[..20], 16), None);
+        // Entry pointing past the end is skipped; an all-bad directory yields None.
+        let mut bad = LOGO_ICO.to_vec();
+        for i in 0..le16(&bad, 4).unwrap_or(0) as usize {
+            let entry = 6 + i * 16;
+            let huge = u32::MAX - 4;
+            bad[entry + 8..entry + 12].copy_from_slice(&huge.to_le_bytes());
+        }
+        assert_eq!(ico_image_for_size(&bad, 16), None);
     }
 
     #[test]
     fn icon_resource_is_accepted_by_windows() {
-        let size = 32u32;
-        let ico = build_icon_ico(size);
-        // SAFETY: the bytes after the ICO container are one RT_ICON image; the
-        // returned HICON is destroyed.
-        let result = unsafe {
-            CreateIconFromResourceEx(
-                &ico[ICON_IMAGE_OFFSET..],
-                true,
-                0x0003_0000,
-                size as i32,
-                size as i32,
-                LR_DEFAULTCOLOR,
-            )
-        };
-        match &result {
-            Ok(icon) => {
-                // SAFETY: `icon` was returned by CreateIconFromResourceEx and is destroyed once.
-                let _ = unsafe { DestroyIcon(*icon) };
+        for size in [16u32, 24, 32, 48] {
+            let (dim, image) = ico_image_for_size(LOGO_ICO, size).expect("embedded icon entry");
+            // SAFETY: `image` is one RT_ICON image from the embedded .ico; the
+            // returned HICON is destroyed once below.
+            let result = unsafe {
+                CreateIconFromResourceEx(
+                    image,
+                    true,
+                    0x0003_0000,
+                    dim as i32,
+                    dim as i32,
+                    LR_DEFAULTCOLOR,
+                )
+            };
+            match result {
+                Ok(icon) => {
+                    // SAFETY: `icon` came from CreateIconFromResourceEx and is destroyed once.
+                    let _ = unsafe { DestroyIcon(icon) };
+                }
+                Err(err) => panic!("CreateIconFromResourceEx failed for {dim}px: {err}"),
             }
-            Err(err) => panic!("CreateIconFromResourceEx failed: {err} ({err:?})"),
         }
-    }
-
-    #[test]
-    fn ico_size_is_clamped_to_sane_bounds() {
-        let tiny = build_icon_ico(1);
-        assert_eq!(tiny[6], 8);
-        assert_eq!(tiny[7], 8);
-        let huge = build_icon_ico(1024);
-        assert_eq!(huge[6], 255);
-        assert_eq!(huge[7], 255);
     }
 }

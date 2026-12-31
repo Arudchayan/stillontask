@@ -35,6 +35,20 @@ body {
   padding: 16px;
 }
 
+.head .brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.head .brand-mark {
+  display: block;
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  flex: 0 0 auto;
+}
+
 .head h1 {
   margin: 0;
   font-size: 15px;

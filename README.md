@@ -1,6 +1,15 @@
-# StillOnTask
+<div align="center">
+  <img src="assets/logo/stillon-task-banner.png" alt="StillOnTask — Still on task? We'll ask." width="720">
+  <br><br>
 
-> Still on task? We'll ask — or roast you.
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-7AA2FF"></a>
+  <img alt="Windows 11 x64" src="https://img.shields.io/badge/platform-Windows%2011%20x64-0B0B0E">
+  <img alt="Rust 1.94" src="https://img.shields.io/badge/Rust-1.94-0B0B0E">
+  <a href="https://github.com/Arudchayan/stillontask/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Arudchayan/stillontask/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="Free and local" src="https://img.shields.io/badge/free%20%C2%B7%20local%20%C2%B7%20no%20account-0B0B0E">
+
+  <h3>Still on task? We'll ask — or roast you.</h3>
+</div>
 
 **StillOnTask** is a featherweight, free (MIT), local-first attention monitor for Windows. It sees which app you are using — and, with the StillOnTask Companion extension, the base domain of the active tab in Chrome or Edge — tracks time against rules you write in TOML, and nudges you back with a personality you choose: from a gentle *"still on task?"* to (later) an opt-in, bleeped roast.
 
@@ -34,6 +43,14 @@
 
 **Tone ladder:** 0 Quiet · 1 Gentle (default) · 2 Coach · 3 Snarky (18+, opt-in) · 4 Savage (18+, opt-in, bleeped profanity only, animated card, capped). The alpha ships **L0–L2 only**; nothing above Coach exists yet.
 
+## Screenshots
+
+| Rules | Schedule | General |
+|---|---|---|
+| ![Settings — Rules](assets/screenshots/settings-rules.png) | ![Settings — Schedule](assets/screenshots/settings-schedule.png) | ![Settings — General](assets/screenshots/settings-general.png) |
+
+*The StillOnTask Settings window (`Settings…` in the tray menu). The app mark and banner are rendered in code with [Blood](https://github.com/anomalyco/blood) — scene sources and build steps live in [`assets/logo/`](assets/logo/README.md).*
+
 ## Repository layout
 
 | Path | What it is |
@@ -48,6 +65,7 @@
 | `crates/stillontask-nm` | Native-messaging host (`stillontask-nm.exe`) launched by the browser |
 | `companion/` | StillOnTask Companion — WXT/TypeScript MV3 extension (Chrome/Edge) and host-registration/dev scripts |
 | `packaging/` | Release staging script and NSIS installer script — see [`packaging/README.md`](packaging/README.md) |
+| `assets/` | Blood-rendered logo assets (`assets/logo/` — PNG sizes, multi-resolution `.ico`, banner, scene sources) and UI screenshots |
 | `.github/workflows/` | CI (`ci.yml`) and unsigned release artifacts (`release.yml`) |
 | `docs/` | Research, architecture decisions, design docs — start at [`docs/README.md`](docs/README.md) |
 

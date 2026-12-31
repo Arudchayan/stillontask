@@ -200,12 +200,13 @@ if ($Nsis) {
         Write-Host '  Install NSIS 3 (https://nsis.sourceforge.io/Download) and re-run:'
         Write-Host "    pwsh -File packaging/build-release.ps1 -Version $Version -Nsis"
         Write-Host '  Or compile manually:'
-        Write-Host "    makensis /DVERSION=$Version /DSOURCE_DIR=`"$StageDir`" /DOUT_FILE=`"$SetupPath`" `"$NsiScript`""
+        Write-Host "    makensis /DVERSION=$Version /DSOURCE_DIR=`"$StageDir`" /DOUT_FILE=`"$SetupPath`" /DICON_FILE=`"$(Join-Path $RepoRoot 'assets\logo\stillon-task.ico')`" `"$NsiScript`""
     } else {
         Invoke-Checked -FilePath $makensis.Source -ArgumentList @(
             "/DVERSION=$Version",
             "/DSOURCE_DIR=$StageDir",
             "/DOUT_FILE=$SetupPath",
+            "/DICON_FILE=$(Join-Path $RepoRoot 'assets\logo\stillon-task.ico')",
             $NsiScript
         ) -WorkingDirectory $RepoRoot
         if (-not (Test-Path -LiteralPath $SetupPath -PathType Leaf)) {

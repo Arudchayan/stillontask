@@ -6,8 +6,9 @@ use core::mem::size_of;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_DATA_FLAGS,
-    NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
@@ -22,38 +23,63 @@ pub const TRAY_ICON_ID: u32 = 1;
 pub const MENU_PAUSE: u32 = 1;
 /// Tray menu command: exit the process.
 pub const MENU_EXIT: u32 = 2;
+/// Tray menu command: show a preview nudge card.
+pub const MENU_NUDGE_NOW: u32 = 3;
+/// Tray menu command: silence nudges until the next logical day.
+pub const MENU_STOP_TODAY: u32 = 4;
+/// Tray menu command: re-read `config.toml`.
+pub const MENU_RELOAD_CONFIG: u32 = 5;
+/// Tray menu command: open the config folder in Explorer.
+pub const MENU_OPEN_CONFIG: u32 = 6;
+/// Tray menu command: toggle the per-user auto-start entry.
+pub const MENU_AUTOSTART: u32 = 7;
+/// Tray menu command: open the Today window.
+pub const MENU_TODAY: u32 = 8;
 /// `NOTIFYICONDATAW::szTip` holds 128 UTF-16 units including the terminator.
 const TIP_MAX_UNITS: usize = 127;
+/// `NOTIFYICONDATAW::szInfoTitle` holds 64 UTF-16 units including the terminator.
+const BALLOON_TITLE_MAX_UNITS: usize = 63;
+/// `NOTIFYICONDATAW::szInfo` holds 256 UTF-16 units including the terminator.
+const BALLOON_TEXT_MAX_UNITS: usize = 255;
 /// Offset of the single image inside the `.ico` container (6 + 16 header bytes).
 pub const ICON_IMAGE_OFFSET: usize = 22;
 
-/// Tooltip for the tray icon: `StillOnTask — <exe>` or the paused variant.
-/// Always fits `NOTIFYICONDATAW::szTip`.
-pub fn tooltip_text(paused: bool, exe: Option<&str>) -> String {
+/// Tooltip for the tray icon: `StillOnTask — <exe> · <site>` while a browser
+/// with a fresh, focused companion observation is in front; the paused variant
+/// drops the site. Always fits `NOTIFYICONDATAW::szTip`; never carries URLs or
+/// titles.
+pub fn tooltip_text(paused: bool, exe: Option<&str>, site: Option<&str>) -> String {
     let app = exe.filter(|name| !name.is_empty()).unwrap_or("unknown");
     let raw = if paused {
         format!("StillOnTask — Paused ({app})")
     } else {
-        format!("StillOnTask — {app}")
+        match site.filter(|site| !site.is_empty()) {
+            Some(site) => format!("StillOnTask — {app} · {site}"),
+            None => format!("StillOnTask — {app}"),
+        }
     };
     clamp_tip(raw)
+}
+
+/// At most `max_units` UTF-16 code units of `text`, never splitting a surrogate pair.
+fn wide_units(text: &str, max_units: usize) -> Vec<u16> {
+    let mut out = Vec::new();
+    for ch in text.chars() {
+        let width = ch.len_utf16();
+        if out.len() + width > max_units {
+            break;
+        }
+        let mut buf = [0u16; 2];
+        out.extend_from_slice(ch.encode_utf16(&mut buf));
+    }
+    out
 }
 
 fn clamp_tip(text: String) -> String {
     if text.encode_utf16().count() <= TIP_MAX_UNITS {
         return text;
     }
-    let mut out = String::new();
-    let mut units = 0;
-    for ch in text.chars() {
-        let width = ch.len_utf16();
-        if units + width > TIP_MAX_UNITS {
-            break;
-        }
-        out.push(ch);
-        units += width;
-    }
-    out
+    String::from_utf16_lossy(&wide_units(&text, TIP_MAX_UNITS))
 }
 
 /// One pixel of the tray glyph as premultiplied BGRA.
@@ -236,19 +262,68 @@ impl TrayIcon {
         self.added
     }
 
+    /// Shows a tray balloon notification (no sound, respects quiet time).
+    /// Best effort: returns false when the shell rejects the notification.
+    pub fn show_balloon(&mut self, title: &str, text: &str) -> bool {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME,
+            ..Default::default()
+        };
+        let title_units = wide_units(title, BALLOON_TITLE_MAX_UNITS);
+        data.szInfoTitle[..title_units.len()].copy_from_slice(&title_units);
+        let text_units = wide_units(text, BALLOON_TEXT_MAX_UNITS);
+        data.szInfo[..text_units.len()].copy_from_slice(&text_units);
+        // SAFETY: `data` is fully initialised with cbSize set; `hwnd` is our
+        // live hidden window and the icon was added with the same hWnd/uID.
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
+    }
+
     /// Shows the right-click menu at the cursor and returns the chosen
-    /// [`MENU_PAUSE`]/[`MENU_EXIT`] id, or 0 when dismissed.
-    pub fn show_menu(&self, paused: bool) -> u32 {
+    /// `MENU_*` id, or 0 when dismissed. `autostart_enabled` selects the label
+    /// of the auto-start toggle.
+    pub fn show_menu(&self, paused: bool, autostart_enabled: bool) -> u32 {
         // SAFETY: CreatePopupMenu takes no pointers; the handle is destroyed below.
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return 0;
         };
         let pause_label = if paused { w!("Resume") } else { w!("Pause 1h") };
+        let autostart_label = if autostart_enabled {
+            w!("Disable auto-start")
+        } else {
+            w!("Enable auto-start")
+        };
         let mut command = 0u32;
         // SAFETY: `menu` is a live HMENU; labels are static NUL-terminated wide
         // strings; TrackPopupMenu runs the modal menu loop on this UI thread.
         unsafe {
+            let _ = AppendMenuW(menu, MF_STRING, MENU_TODAY as usize, w!("Open Today"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_PAUSE as usize, pause_label);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, MENU_NUDGE_NOW as usize, w!("Nudge me now"));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_STOP_TODAY as usize,
+                w!("Stop for today"),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_RELOAD_CONFIG as usize,
+                w!("Reload config"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_OPEN_CONFIG as usize,
+                w!("Open config folder"),
+            );
+            let _ = AppendMenuW(menu, MF_STRING, MENU_AUTOSTART as usize, autostart_label);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, w!("Exit"));
             // Required so the menu dismisses when clicking elsewhere.
@@ -293,29 +368,59 @@ mod tests {
     #[test]
     fn tooltip_formats_running_and_paused_states() {
         assert_eq!(
-            tooltip_text(false, Some("chrome.exe")),
+            tooltip_text(false, Some("chrome.exe"), None),
             "StillOnTask — chrome.exe"
         );
         assert_eq!(
-            tooltip_text(true, Some("chrome.exe")),
+            tooltip_text(true, Some("chrome.exe"), None),
             "StillOnTask — Paused (chrome.exe)"
         );
-        assert_eq!(tooltip_text(false, None), "StillOnTask — unknown");
-        assert_eq!(tooltip_text(false, Some("")), "StillOnTask — unknown");
-        assert_eq!(tooltip_text(true, None), "StillOnTask — Paused (unknown)");
+        assert_eq!(tooltip_text(false, None, None), "StillOnTask — unknown");
+        assert_eq!(tooltip_text(false, Some(""), None), "StillOnTask — unknown");
+        assert_eq!(
+            tooltip_text(true, None, None),
+            "StillOnTask — Paused (unknown)"
+        );
+    }
+
+    #[test]
+    fn tooltip_includes_the_site_only_while_running() {
+        assert_eq!(
+            tooltip_text(false, Some("chrome.exe"), Some("x.com")),
+            "StillOnTask — chrome.exe · x.com"
+        );
+        assert_eq!(
+            tooltip_text(false, Some("chrome.exe"), Some("")),
+            "StillOnTask — chrome.exe"
+        );
+        assert_eq!(
+            tooltip_text(true, Some("chrome.exe"), Some("x.com")),
+            "StillOnTask — Paused (chrome.exe)"
+        );
+        // A long domain still fits the 127-unit tooltip buffer.
+        let domain = format!("{}.example", "a".repeat(250));
+        let tip = tooltip_text(false, Some("chrome.exe"), Some(&domain));
+        assert!(tip.encode_utf16().count() <= TIP_MAX_UNITS);
+        assert!(tip.starts_with("StillOnTask — chrome.exe · "));
     }
 
     #[test]
     fn tooltip_is_clamped_to_the_notify_icon_buffer() {
         let long = "x".repeat(500);
-        let tip = tooltip_text(false, Some(&long));
+        let tip = tooltip_text(false, Some(&long), None);
         assert_eq!(tip.encode_utf16().count(), TIP_MAX_UNITS);
         assert!(tip.starts_with("StillOnTask — xxx"));
         // Multi-unit characters are never split.
         let emoji = "😀".repeat(200);
-        let tip = tooltip_text(false, Some(&emoji));
+        let tip = tooltip_text(false, Some(&emoji), None);
         assert!(tip.encode_utf16().count() <= TIP_MAX_UNITS);
         assert!(tip.encode_utf16().count() >= TIP_MAX_UNITS - 1);
+        // Same guarantee for balloon fields.
+        let title = wide_units(&"😀".repeat(100), BALLOON_TITLE_MAX_UNITS);
+        assert!(title.len() <= BALLOON_TITLE_MAX_UNITS);
+        assert_eq!(title.len() % 2, 0);
+        let body = wide_units(&"y".repeat(500), BALLOON_TEXT_MAX_UNITS);
+        assert_eq!(body.len(), BALLOON_TEXT_MAX_UNITS);
     }
 
     #[test]

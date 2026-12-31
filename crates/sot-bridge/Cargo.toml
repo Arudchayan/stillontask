@@ -13,16 +13,22 @@ serde_json = "1"
 thiserror = "2"
 
 # Pipes are Windows-only; the framing, protocol and naming helpers stay portable.
-# Overlapped I/O (so one endpoint can be read and written from two threads
-# without deadlocking) pulls in two more Win32 feature gates: `Win32_System_IO`
-# for OVERLAPPED/GetOverlappedResult and `Win32_System_Threading` for
-# CreateEventW. No extra crates are added.
+# Win32 feature gates:
+# - `Win32_Security_Authorization`: SDDL security descriptor conversion and the
+#   current-user SID lookup for the pipe DACL.
+# - `Win32_System_IO`: OVERLAPPED/GetOverlappedResult and CancelIoEx.
+# - `Win32_System_Threading`: CreateEventW, OpenProcess,
+#   QueryFullProcessImageNameW, token lookup.
+# - `Win32_System_RemoteDesktop`: ProcessIdToSessionId.
+# No extra crates are added.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
 ] }

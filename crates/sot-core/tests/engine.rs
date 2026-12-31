@@ -391,10 +391,10 @@ fn warning80_requires_a_twenty_minute_limit() {
 }
 
 #[test]
-fn twenty_minute_limit_fires_five_min_then_warning_then_limit() {
+fn twenty_minute_limit_fires_five_min_then_limit_without_redundant_warning() {
     // With a 20-minute limit, "5 minutes left" (usage 900) comes before
-    // "80 % used" (usage 960); both fire because the warning has not fired yet
-    // when FiveMinLeft becomes due.
+    // "80 % used" (usage 960). Once FiveMinLeft has fired, Warning80 is skipped
+    // so the user does not get two warnings a minute apart.
     let mut sim = Sim::new(
         r#"
         schema = 1
@@ -410,38 +410,31 @@ fn twenty_minute_limit_fires_five_min_then_warning_then_limit() {
         timed_summary(&sim.log),
         [
             exp_t("r", Trigger::FiveMinLeft, 1, now_at(12, 10, 14, 59)),
-            exp_t("r", Trigger::Warning80, 1, now_at(12, 10, 15, 59)),
             exp_t("r", Trigger::LimitReached, 1, now_at(12, 10, 19, 59)),
         ]
     );
-    assert_eq!(sim.status("r").effects_today, 3);
-    assert_eq!(sim.status("r").effects_today, RULE_DAILY_CAP);
+    assert_eq!(sim.status("r").effects_today, 2);
 }
 
 #[test]
 fn warning80_rounds_up_to_the_first_second_at_or_above_80_percent() {
-    // 80 % of 1201 is 960.8, so the warning fires at usage 961.
+    // 80 % of 3001 is 2400.8, so the warning fires at usage 2401.
     let mut sim = Sim::new(
         r#"
         schema = 1
         [[rules]]
         id = "r"
         target = { kind = "site", domain = "x.com" }
-        daily_limit_sec = 1201
+        daily_limit_sec = 3001
     "#,
     );
     sim.watch("chrome.exe", Some("x.com"));
-    // FiveMinLeft comes due at usage 901 first (tick 10:15:00).
-    sim.run(960);
-    assert_eq!(
-        timed_summary(&sim.log),
-        [exp_t("r", Trigger::FiveMinLeft, 1, now_at(12, 10, 15, 0))]
-    );
-    assert_eq!(sim.status("r").usage_sec, 960);
-    let warn = sim.run_timed(1); // usage 961 at 10:16:00
+    sim.run(2400);
+    assert!(sim.log.is_empty());
+    let warn = sim.run_timed(1); // tick at 10:40:00 adds the 2401st second
     assert_eq!(
         timed_summary(&warn),
-        [exp_t("r", Trigger::Warning80, 1, now_at(12, 10, 16, 0))]
+        [exp_t("r", Trigger::Warning80, 1, now_at(12, 10, 40, 0))]
     );
 }
 
@@ -480,8 +473,9 @@ fn five_min_left_fires_for_long_limits_and_is_skipped_at_899_seconds() {
 }
 
 #[test]
-fn five_min_left_same_tick_as_warning80_wins_priority_and_warning_follows() {
+fn five_min_left_wins_the_same_tick_and_warning80_is_skipped() {
     // 1500 s: 80 % and "300 s left" both become true at usage 1200.
+    // FiveMinLeft wins the tick; Warning80 is then skipped for the day.
     let mut sim = Sim::new(
         r#"
         schema = 1
@@ -497,7 +491,6 @@ fn five_min_left_same_tick_as_warning80_wins_priority_and_warning_follows() {
         timed_summary(&sim.log),
         [
             exp_t("r", Trigger::FiveMinLeft, 1, now_at(12, 10, 19, 59)),
-            exp_t("r", Trigger::Warning80, 1, now_at(12, 10, 20, 0)),
             exp_t("r", Trigger::LimitReached, 1, now_at(12, 10, 24, 59)),
         ]
     );
@@ -997,6 +990,46 @@ fn snooze_suppresses_reopen_and_fires_it_at_expiry_if_still_open() {
     assert_eq!(sim.status("r").snooze_until, None);
     assert_eq!(sim.status("r").usage_sec, 61 + 299);
     assert_eq!(sim.log.len(), 2);
+}
+
+#[test]
+fn snooze_started_at_limit_rearms_reopen_at_each_expiry() {
+    let mut sim = Sim::new(X_60);
+    sim.watch("chrome.exe", Some("x.com"));
+    sim.run(60); // LimitReached at 10:00:59; now 10:01:00, usage 60
+    assert!(sim.snooze("r", 5)); // until 10:06:00
+
+    // Still on x.com the whole time: nothing fires while snoozed.
+    assert!(sim.run_timed(300).is_empty()); // 10:01:00 .. 10:05:59, usage 360
+    // Snooze expiry while still matching above the limit re-arms ReopenAfterLimit.
+    let first = sim.run_timed(1); // 10:06:00, usage 361
+    assert_eq!(
+        timed_summary(&first),
+        [exp_t(
+            "r",
+            Trigger::ReopenAfterLimit,
+            1,
+            now_at(12, 10, 6, 0)
+        )]
+    );
+    assert_eq!(sim.status("r").effects_today, 2);
+
+    // A second snooze (from the reopen nudge) clears the cooldown and fires again
+    // when it expires; the third snooze of the day is refused.
+    assert!(sim.snooze("r", 5)); // from 10:06:01 until 10:11:01
+    assert!(sim.run_timed(300).is_empty()); // 10:06:01 .. 10:11:00
+    let second = sim.run_timed(1); // 10:11:01
+    assert_eq!(
+        timed_summary(&second),
+        [exp_t(
+            "r",
+            Trigger::ReopenAfterLimit,
+            1,
+            now_at(12, 10, 11, 1)
+        )]
+    );
+    assert_eq!(sim.status("r").effects_today, 3);
+    assert!(!sim.snooze("r", 5));
 }
 
 #[test]

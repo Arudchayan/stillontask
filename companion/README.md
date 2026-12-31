@@ -75,8 +75,12 @@ badge shows `!` only while `app_not_running`.
 
 ```text
 companion/
-  wxt.config.ts              manifest: name, permissions, action, minimum_chrome_version 105
-  scripts/check-manifest.mjs post-build manifest guard
+  wxt.config.ts              manifest: name, permissions, pinned key, action, minimum_chrome_version 105
+  scripts/extension-key.mjs  pinned RSA-2048 public key only (goes into manifest `key`)
+  scripts/extension-id.mjs   derives/validates the pinned Chromium extension ID
+  scripts/check-manifest.mjs post-build manifest guard (+ key/ID and host allowlist drift checks)
+  scripts/install-host.ps1   per-user native-host manifest + HKCU registration (-WhatIf/-DryRun)
+  scripts/uninstall-host.ps1 selective removal of that registration + manifest (-WhatIf/-DryRun)
   src/companion/
     domain.ts                tldts reduction + intranet/IP/suffix/shape filters + ignored list
     protocol.ts              constants, frame builders, strict host-reply parser, observation validator
@@ -97,57 +101,74 @@ Requires Node 20+ (built with Node 24 / npm 11).
 cd companion
 npm install            # also runs `wxt prepare`
 npm run dev            # WXT dev server with an unpacked Chrome profile
-npm run build          # -> .output/chrome-mv3, then verifies manifest.json
+npm run build          # -> .output/chrome-mv3, then verifies manifest.json + pinned key/ID
 npm run typecheck      # wxt prepare + tsc --noEmit
 npm test               # vitest run
 npm run zip            # -> .output/stillon-task-companion-0.1.0-chrome.zip
+node scripts/extension-id.mjs   # prints/validates the pinned extension ID
 ```
 
-Load unpacked: open `chrome://extensions` (or `edge://extensions`), enable
-Developer mode, "Load unpacked", select `companion/.output/chrome-mv3`.
+Load unpacked: open `chrome://extensions` (or `edge://extensions`,
+`brave://extensions`), enable Developer mode, "Load unpacked", select
+`companion/.output/chrome-mv3`. The extension card shows the pinned ID below.
 
-Build output (v0.1.0): `manifest.json` (427 B), `background.js` (7.7 kB),
+Build output (v0.1.0): `manifest.json` (828 B), `background.js` (7.7 kB),
 `popup.html` (1.35 kB), `chunks/browser-*.js` (282 kB — the `tldts` Public
 Suffix List shared by background and popup), `chunks/popup-*.js` (2.1 kB),
-`assets/popup-*.css` (1.6 kB). Total ≈ 295.5 kB unpacked, ≈ 124 kB zipped
+`assets/popup-*.css` (1.6 kB). Total ≈ 296 kB unpacked, ≈ 124 kB zipped
 (`npm run zip`); the background worker bundle alone is 7.7 kB.
 
-## Native host and dev extension ID
+## Native host and pinned extension ID
 
 The host name is `com.stillontask.host`. The native host binary is
 `crates/stillontask-nm`:
 
 ```powershell
 cargo build -p stillontask-nm            # target\debug\stillontask-nm.exe
-cargo build --release -p stillontask-nm  # target\release\stillontask-nm.exe (≈240 kB, GUI subsystem)
+cargo build --release -p stillontask-nm  # target\release\stillontask-nm.exe (GUI subsystem)
 ```
 
-### Extension ID placeholder
+### Pinned extension ID
 
-The extension currently has no pinned store ID. Chromium derives an unpacked
-extension's ID from its absolute path, so your dev ID will differ from the
-placeholder compiled into the host:
+The extension ID is pinned to **`gmhmgdaeinjaaajfejdjidgeclaemmjb`**
+(origin `chrome-extension://gmhmgdaeinjaaajfejdjidgeclaemmjb/`).
 
-- `crates/stillontask-nm/src/auth.rs` has `ALLOWED_ORIGINS = &[DEV_CHROMIUM_ORIGIN]`
-  with placeholder `chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/`
-  (32 × `a`). **Replace it with the real Chrome Web Store ID (also used by
-  Brave) and Edge Add-ons ID when they are frozen, and pin the same IDs in the
-  host manifest(s) and `ALLOWED_FIREFOX_EXTENSIONS` for Firefox.** Never add a
-  wildcard.
-- For manual testing with an unpacked extension, either:
-  1. list your unpacked ID (`chrome://extensions` → the 32-character ID) in the
-     host manifest's `allowed_origins`, and launch Chrome from a shell with
-     `STILLONTASK_DEV_ORIGIN=chrome-extension://<unpacked-id>/` set — the host
-     honours this variable **only in debug builds** (`cfg!(debug_assertions)`)
-     and ignores it in release; or
-  2. give the extension a stable ID by adding a manifest `key` (the public key
-     of the future store item) and allowlist that ID in the host.
+- `scripts/extension-key.mjs` holds the RSA-2048 public key (SubjectPublicKeyInfo
+  DER, base64). `wxt.config.ts` copies it into the manifest `key`, so Chrome,
+  Edge and Brave derive this same stable ID for the unpacked build. **Only the
+  public key is in the repository; the matching private key is not stored here.**
+- `scripts/extension-id.mjs` derives the ID (first 16 bytes of SHA-256 over the
+  DER, each nibble mapped to `a`–`p`): no arguments prints and validates the
+  pinned ID, `node scripts/extension-id.mjs <base64-key>` derives another key's
+  ID, `--check <id>` validates an expected ID.
+- `scripts/check-manifest.mjs` (run by `npm run build`) fails if `manifest.key`
+  is missing or differs from the pinned key, if the key does not derive the
+  pinned ID, or if `crates/stillontask-nm/src/auth.rs` /
+  `scripts/install-host.ps1` do not contain the pinned origin.
+- `crates/stillontask-nm/src/auth.rs` compiles `ALLOWED_ORIGINS` with exactly
+  that origin (`PINNED_CHROMIUM_ORIGIN`). No wildcard or prefix match.
+- `ALLOWED_FIREFOX_EXTENSIONS` stays empty: Firefox is not wired yet.
 
-### Host manifest (Chromium: Chrome, Edge, Brave, Chromium)
+### Install the native host (per user, no admin)
 
-`com.stillontask.host.chromium.json` — for production the installer writes this
-under `%LOCALAPPDATA%\Programs\StillOnTask\native-host\` and points the registry
-at it. For local development use absolute paths to your build output:
+```powershell
+# Production layout: expects %LOCALAPPDATA%\Programs\StillOnTask\stillontask-nm.exe
+pwsh -File scripts/install-host.ps1
+
+# From a repo build: point at the built host binary
+pwsh -File scripts/install-host.ps1 -HostExe E:\Repos\StillOnTask\target\release\stillontask-nm.exe
+
+# Optional custom manifest directory
+pwsh -File scripts/install-host.ps1 -HostExe <path> -ManifestDir <dir>
+
+# Dry run (alias -DryRun): writes the manifest to a temp dir (or -ManifestDir),
+# prints the registry operations, and does not touch the registry
+pwsh -File scripts/install-host.ps1 -WhatIf
+```
+
+`install-host.ps1` writes
+`%LOCALAPPDATA%\StillOnTask\native-host\com.stillontask.host.json` (or the same
+file name under `-ManifestDir`):
 
 ```json
 {
@@ -156,70 +177,114 @@ at it. For local development use absolute paths to your build output:
   "path": "C:\\Users\\<user>\\AppData\\Local\\Programs\\StillOnTask\\stillontask-nm.exe",
   "type": "stdio",
   "allowed_origins": [
-    "chrome-extension://<CHROME_WEB_STORE_ID>/",
-    "chrome-extension://<EDGE_ADDONS_ID>/"
+    "chrome-extension://gmhmgdaeinjaaajfejdjidgeclaemmjb/"
   ]
 }
 ```
 
-Dev variant: set `"path"` to `E:\\Repos\\StillOnTask\\target\\debug\\stillontask-nm.exe`
-and put your actual unpacked ID in `allowed_origins` (Chrome validates this list
-before it even launches the host, so the manifest entry is always required).
+and registers that manifest path as the default value under HKCU (no admin):
 
-Per-user registry value (default `REG_SZ` value = full path to the manifest JSON;
-no admin needed):
+| Browser | Key |
+| ------- | --- |
+| Chrome  | `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.stillontask.host` |
+| Edge    | `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.stillontask.host` |
+| Brave   | `HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.stillontask.host` |
 
-| Browser  | Key |
-| -------- | --- |
-| Chrome   | `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.stillontask.host` |
-| Edge     | `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.stillontask.host` |
-| Chromium | `HKCU\Software\Chromium\NativeMessagingHosts\com.stillontask.host` |
-| Brave    | `HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.stillontask.host` (also the Chrome key) |
-
-Example for a dev manifest at `C:\dev\com.stillontask.host.chromium.json`:
+Uninstall (pass `-ManifestDir` if install used a custom one):
 
 ```powershell
-$key = 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.stillontask.host'
-New-Item -Path $key -Force | Out-Null
-Set-Item -LiteralPath $key -Value 'C:\dev\com.stillontask.host.chromium.json'
+pwsh -File scripts/uninstall-host.ps1 [-ManifestDir <dir>] [-DryRun]
 ```
 
-Firefox (not wired yet) uses `argv[1] = <manifest path>`, `argv[2] = <add-on id>`
-and a manifest with `allowed_extensions`; the compiled allowlist for it
-(`ALLOWED_FIREFOX_EXTENSIONS`) is empty in this spike.
+`uninstall-host.ps1` removes only those keys whose default value equals that
+manifest path (keys pointing elsewhere are left untouched) and then deletes the
+manifest file. It does not delete `stillontask-nm.exe` or anything else.
+Chromium's optional `HKCU\Software\Chromium\NativeMessagingHosts\com.stillontask.host`
+key is not written by the script.
+
+Firefox (not wired yet) would use `argv[1] = <manifest path>`,
+`argv[2] = <add-on id>` and a manifest with `allowed_extensions`; the scripts do
+not write Firefox keys or manifests.
 
 ### Host behaviour and debug-only switches
 
 `stillontask-nm.exe` authorises argv against the compiled allowlist (exit 3,
 nothing on stdout when refused), connects to `\\.\pipe\StillOnTask.<user SID>`
-within 500 ms, writes one `status: app_not_running` frame and exits 0 if the app
-is not running, otherwise relays validated frames between stdio and the pipe.
-Invalid input produces one `status: host_error` frame and exit 2.
+within 500 ms and verifies the pipe server (image base name `stillontask.exe`,
+same Windows session). If the app is not running, it writes one
+`status: app_not_running` frame and exits 0; a server that fails verification
+(or any other connect failure) yields one `status: host_error` frame and exit 0.
+Otherwise it relays validated frames between stdio and the pipe. Invalid input
+produces one `status: host_error` frame and exit 2.
 
-`stillontask-nm.exe` is built as a Windows GUI-subsystem executable so it
-never flashes a console window. Its stdio framing works with browser-created
-pipes, `cmd.exe` pipelines (`type hello.bin | stillontask-nm.exe ... > out.bin`)
-and `Start-Process -RedirectStandardInput/-RedirectStandardOutput`; PowerShell's
-own pipeline operator, however, does not wait for GUI-subsystem executables, so
-use one of those forms when testing by hand.
+`stillontask-nm.exe` is built as a Windows GUI-subsystem executable so it never
+flashes a console window. Its stdio framing works with browser-created pipes,
+`cmd.exe` pipelines (`type hello.bin | stillontask-nm.exe ... > out.bin`) and
+`Start-Process -RedirectStandardInput/-RedirectStandardOutput`; PowerShell's own
+pipeline operator, however, does not wait for GUI-subsystem executables, so use
+one of those forms when testing by hand.
 
-Debug builds (`cargo build -p stillontask-nm`) additionally read two variables
-that are ignored in release builds (in release the names are not even present
-in the binary):
+Debug builds (`cargo build -p stillontask-nm`) additionally read three variables
+that are ignored in release builds (in release the names are not even present in
+the binary):
 
 - `STILLONTASK_DEV_ORIGIN` — extra allowed origin / add-on ID for the caller check.
 - `STILLONTASK_PIPE_NAME` — alternate pipe name (used by the host integration tests).
+- `STILLONTASK_ALLOW_TEST_SERVER` — semicolon-separated extra server image base
+  names accepted by server verification (the host integration tests list the
+  test binary here; release builds accept only `stillontask.exe`).
+
+### Pipe security (`crates/sot-bridge`)
+
+- Pipe name: `\\.\pipe\StillOnTask.<current user SID>` (`pipe_name_for`).
+- Every instance is created with an explicit current-user-only DACL from SDDL
+  `D:P(A;;GA;;;<current user SID>)` (`ConvertStringSecurityDescriptorToSecurityDescriptorW`
+  + `SECURITY_ATTRIBUTES`) and with `PIPE_REJECT_REMOTE_CLIENTS`.
+- `FILE_FLAG_FIRST_PIPE_INSTANCE` is set on the first instance only. If the name
+  already exists, bind fails closed with `PipeError::AlreadyExists` and is never
+  retried without the flag.
+- `PipeHub` (multi-client): after each connection is accepted it immediately
+  creates the next listening instance without the first-instance flag, so several
+  extension hosts (one per browser profile) can stay connected concurrently. `hub.accept()` blocks per connection, verifies
+  the client and returns a `VerifiedClient`; mismatches close the connection,
+  return `PipeError::PeerRejected`, and the hub keeps serving. `hub.stop()` (also
+  called by `Drop`) cancels a blocked accept and releases the pipe name.
+- Server-side client verification (`PipeHub::accept`, default `PeerPolicy`):
+  `GetNamedPipeClientProcessId` → `ProcessIdToSessionId` (same session) →
+  `QueryFullProcessImageNameW` base name equals `stillontask-nm.exe`
+  (case-insensitive).
+- Host-side server verification (`PipeClient::connect_verified`, used by
+  `stillontask-nm`): `GetNamedPipeServerProcessId` → same session → image base
+  name equals `stillontask.exe`. `PipeClient::connect` and
+  `PipeServer::bind`/`accept` remain for tests and compatibility but do not
+  verify the peer.
+- Limits: the image-name/session check is defence in depth, not authentication.
+  A same-user process can copy or rename an allowed executable (and the pipe
+  name is predictable from the SID). The per-user DACL, the first-instance
+  fail-closed rule, `PIPE_REJECT_REMOTE_CLIENTS` and (later) Authenticode signing
+  are the primary boundaries. Same-user malware and administrators are out of
+  scope; there is no publisher/signature check yet.
+- In-process DACL readback is tested (`GetSecurityInfo` →
+  `ConvertSecurityDescriptorToStringSecurityDescriptorW` shows a single ACE for
+  the current user).
 
 ## Testing status
 
 - `npm test`: Vitest unit tests for domain filtering, observation building,
   protocol parsing/validation and the connection state machine (fake port, fake
   timers).
-- `npm run typecheck`, `npm run build` (including the manifest guard).
+- `npm run typecheck`, `npm run build` (including the manifest guard:
+  permissions, forbidden keys, pinned `key`/ID and host-allowlist origin).
+- `node scripts/extension-id.mjs` prints/validates the pinned ID.
+- Installer/uninstaller scripts: exercised with `-DryRun`/`-WhatIf` only (manifest
+  JSON plus printed registry operations, no registry writes).
 - Rust side: `cargo test -p sot-bridge -p stillontask-nm` covers framing,
-  protocol validation, real named pipes and the host binary reading real framed
-  stdin and writing stdout.
+  protocol validation, real named pipes, the multi-client hub (two concurrent
+  clients, wrong-image client rejected, squatting fails closed, stop unblocks
+  accept), client-side server-image verification, the DACL readback, and the host
+  binary reading real framed stdin and writing stdout (including rejection of an
+  untrusted server image).
 - **Not yet run:** a real browser session driving the extension end to end
-  (Chrome/Edge loading the unpacked build, launching the registered native host
-  and displaying the popup). That remains the week-0 spike's manual
-  verification step.
+  (Chrome/Edge loading the unpacked build with the pinned key, launching the
+  registered native host and displaying the popup). That remains the week-0
+  spike's manual verification step.

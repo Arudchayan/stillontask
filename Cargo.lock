@@ -473,6 +473,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sot-copy"
+version = "0.0.1"
+
+[[package]]
 name = "sot-core"
 version = "0.0.1"
 dependencies = [
@@ -514,7 +518,15 @@ dependencies = [
 name = "stillontask"
 version = "0.0.1"
 dependencies = [
+ "serde",
+ "serde_json",
+ "sot-bridge",
+ "sot-copy",
+ "sot-core",
  "sot-platform-windows",
+ "sot-store",
+ "sot-surface-windows",
+ "tempfile",
  "windows",
 ]
 

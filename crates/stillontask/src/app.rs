@@ -2,11 +2,14 @@
 
 use core::ffi::c_void;
 use core::mem::size_of;
-use std::fs::{File, OpenOptions};
-use std::io::Write as _;
-use std::time::{Duration, Instant};
+use std::os::windows::ffi::OsStrExt as _;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use sot_core::{Action, Effect, LocalDateTime, Now, Observation};
 use sot_platform_windows::PlatformError;
+use sot_platform_windows::autostart;
 use sot_platform_windows::foreground::{AppSnapshot, ForegroundResolver};
 use sot_platform_windows::hook::ForegroundWatcher;
 use sot_platform_windows::idle;
@@ -19,19 +22,34 @@ use sot_platform_windows::power::{
 };
 use sot_platform_windows::session::{self, NotificationState};
 use sot_platform_windows::single_instance::SingleInstance;
+use sot_surface_windows::{
+    CardEvent, CardHandle, CardSpec, SurfaceError, TodayHandle, TodayRule, TodayViewModel,
+    TodayWindow,
+};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetForegroundWindow, GetMessageW, GetWindowLongPtrW, KillTimer, MSG, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION,
-    WM_NCCREATE, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW,
+    RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetTimer, SetWindowLongPtrW,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_NCCREATE, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::bench::{BenchFlags, BenchmarkState};
+use crate::bridge::{self, ExtState};
 use crate::cli::{BenchmarkArgs, Cli};
+use crate::log::Logger;
+use crate::nudge::{
+    BTN_BACK_TO_IT, BTN_DONE, BTN_FIVE_MORE, PendingEffect, ShowGate, card_content, card_spec,
+    defer, expire_pending, preview_card_spec, rule_label, show_allowed, take_live, trigger_code,
+};
+use crate::paths::{self, AppPaths};
+use crate::runtime::Runtime;
 use crate::tray::{self, TrayIcon};
 use crate::{WM_APP_FOREGROUND, WM_APP_TRAY};
 
@@ -45,6 +63,8 @@ const PAUSE_SECONDS: u64 = 3_600;
 /// No input for this long means the user is idle.
 const IDLE_THRESHOLD_SECONDS: u64 = 60;
 const BENCH_INSTANCE_TAG: &str = "benchmark";
+/// A card that outlives its 30 s auto-dismiss by this much is treated as gone.
+const CARD_VISIBLE_LIMIT: Duration = Duration::from_secs(35);
 
 /// What the user is doing right now, recomputed on every tick/event.
 struct Activity {
@@ -53,6 +73,16 @@ struct Activity {
     notification_state: Option<NotificationState>,
     /// Unpaused, unlocked, not suspended, foreground present and user not idle.
     active: bool,
+}
+
+/// State of the nudge card currently on screen (at most one at a time).
+struct CardCtx {
+    handle: CardHandle,
+    /// Rule that produced the card; `None` for preview cards.
+    rule_id: Option<String>,
+    shown_at: Instant,
+    /// Preview cards exercise the surface without touching engine state.
+    preview: bool,
 }
 
 struct AppState {
@@ -74,11 +104,21 @@ struct AppState {
     /// Foreground resolver with a short-lived process-identity cache.
     resolver: ForegroundResolver,
     activity: Activity,
-    log: Option<File>,
+    log: Logger,
+    /// Normal-mode engine + encrypted store; `None` in benchmark mode.
+    runtime: Option<Runtime>,
+    /// Extension observation shared with the bridge thread (normal mode only).
+    ext: Option<Arc<Mutex<ExtState>>>,
+    /// The single card currently visible, if any.
+    active_card: Option<CardCtx>,
+    /// Latest effect deferred while showing was unsafe or a card was visible.
+    pending: Option<PendingEffect>,
+    /// The single Today window while open, if any.
+    today: Option<TodayHandle>,
 }
 
 impl AppState {
-    fn new(log: Option<File>, bench_args: Option<BenchmarkArgs>) -> Self {
+    fn new(log: Logger, bench_args: Option<BenchmarkArgs>) -> Self {
         Self {
             hwnd: HWND(core::ptr::null_mut()),
             tray: None,
@@ -104,6 +144,11 @@ impl AppState {
                 active: false,
             },
             log,
+            runtime: None,
+            ext: None,
+            active_card: None,
+            pending: None,
+            today: None,
         }
     }
 
@@ -168,8 +213,7 @@ pub fn run(cli: Cli) -> i32 {
         return i32::from(is_benchmark);
     };
 
-    let log =
-        log_path.and_then(|path| OpenOptions::new().create(true).append(true).open(path).ok());
+    let log = Logger::open(log_path);
     let state = Box::new(AppState::new(log, benchmark));
     let Ok(hwnd) = create_hidden_window(state) else {
         return match headless_args {
@@ -209,7 +253,7 @@ fn configure(hwnd: HWND) {
 
     // Tray first: tray-ready latency is the budget we care about most.
     if let Some(mut tray) = TrayIcon::new(hwnd) {
-        let tip = tray::tooltip_text(false, None);
+        let tip = tray::tooltip_text(false, None, None);
         let added = tray.apply_tip(&tip);
         state.desired_tip = tip;
         state.tray_ok = added;
@@ -232,6 +276,12 @@ fn configure(hwnd: HWND) {
     }
     state.locked = power::is_session_locked().unwrap_or(false);
     state.session_active = power::is_session_active().unwrap_or(true);
+
+    // Slim-alpha runtime: config, encrypted state, bridge ingest. Benchmark
+    // mode stays lean: activity loop, tray and hook only.
+    if state.bench_args.is_none() {
+        start_runtime(state);
+    }
 
     if let Some(snapshot) = state.resolver.resolve() {
         set_foreground(state, snapshot);
@@ -256,6 +306,40 @@ fn configure(hwnd: HWND) {
         ));
     }
     log_line(state, "loop ready");
+}
+
+/// Loads config + encrypted state and starts the bridge ingest thread.
+///
+/// Any failure here is logged and leaves the tray running (in-memory, without
+/// the bridge, or with built-in default rules); it never aborts startup.
+fn start_runtime(state: &mut AppState) {
+    let paths = match AppPaths::from_env() {
+        Ok(paths) => paths,
+        Err(err) => {
+            log_line(state, &err);
+            return;
+        }
+    };
+    match paths::ensure_default_config(&paths) {
+        Ok(true) => log_line(state, "default config created"),
+        Ok(false) => {}
+        Err(err) => log_line(state, &format!("default config write failed: {err}")),
+    }
+    let (runtime, startup_log) = Runtime::open(paths);
+    for line in &startup_log {
+        log_line(state, line);
+    }
+    if runtime.config_error().is_some()
+        && let Some(tray) = state.tray.as_mut()
+    {
+        tray.show_balloon("StillOnTask", "Config error — using defaults");
+    }
+    state.runtime = Some(runtime);
+
+    let ext = Arc::new(Mutex::new(ExtState::default()));
+    if bridge::spawn(Arc::clone(&ext), state.log.clone()) {
+        state.ext = Some(ext);
+    }
 }
 
 /// Stops the timer, drops the state (tray/hook/WTS cleanup) and destroys the window.
@@ -400,18 +484,26 @@ fn handle_message(state: &mut AppState, msg: u32, wparam: WPARAM, lparam: LPARAM
             on_tray_message(state, lparam);
             LRESULT(0)
         }
+        WM_COMMAND => {
+            // Classic menu notifications carry the command id in the low word.
+            handle_menu_command(state, (wparam.0 & 0xFFFF) as u32);
+            LRESULT(0)
+        }
         WM_POWERBROADCAST => on_power_broadcast(state, wparam.0 as u32),
         WM_WTSSESSION_CHANGE => on_session_change(state, wparam.0 as u32),
         WM_QUERYENDSESSION => {
-            // Allow shutdown; persistent state would be flushed here.
+            // Persist immediately and allow shutdown.
+            persist_now(state);
             flush_log(state);
             LRESULT(1)
         }
         WM_ENDSESSION => {
+            persist_now(state);
             flush_log(state);
             LRESULT(0)
         }
         WM_CLOSE | WM_DESTROY => {
+            persist_now(state);
             quit(0);
             LRESULT(0)
         }
@@ -465,6 +557,12 @@ fn tick(state: &mut AppState, now: Instant) {
     refresh_activity(state);
     refresh_tray(state);
 
+    // Slim-alpha accounting, nudge delivery and periodic persistence. Benchmark
+    // mode has no runtime and keeps the original activity-only loop.
+    if state.runtime.is_some() {
+        tick_runtime(state, now);
+    }
+
     let mut due = false;
     if let Some(bench) = state.benchmark.as_mut() {
         bench.record_tick(resolved, elapsed);
@@ -475,6 +573,269 @@ fn tick(state: &mut AppState, now: Instant) {
     if due {
         finish_benchmark(state);
     }
+}
+
+/// One normal-mode tick: drain card events, feed the engine, deliver or defer
+/// effects, and throttle-persist the snapshot. Never blocks on the bridge.
+fn tick_runtime(state: &mut AppState, now: Instant) {
+    let wall = current_now();
+    // Card input first, so a click this second is recorded before the tick.
+    poll_card(state, wall, now);
+
+    let exe = state
+        .activity
+        .foreground
+        .as_ref()
+        .map(|app| app.exe.clone());
+    let (site, audible) = match (exe.as_deref(), &state.ext) {
+        (Some(exe), Some(ext)) => {
+            let ext = bridge::lock(ext);
+            (
+                bridge::effective_site(exe, &ext, now).map(str::to_owned),
+                bridge::effective_audible(exe, &ext, now),
+            )
+        }
+        _ => (None, false),
+    };
+    let observation = exe
+        .as_ref()
+        .map(|exe| Observation::new(exe, site.as_deref(), audible));
+
+    let active = state.activity.active;
+    let effects = match state.runtime.as_mut() {
+        Some(runtime) => {
+            let effects = runtime
+                .engine_mut()
+                .tick(wall, observation.as_ref(), active);
+            if active {
+                runtime.mark_dirty();
+            }
+            effects
+        }
+        None => Vec::new(),
+    };
+
+    // Never leave a card up while a suppressor is active.
+    let gate = show_gate(state);
+    let allowed = show_allowed(&gate);
+    if !allowed && state.active_card.is_some() {
+        state.active_card = None;
+        log_line(state, "card closed (gate)");
+    }
+    let can_show = allowed && state.active_card.is_none();
+
+    // At most one effect per tick. A new effect supersedes any older pending one.
+    if let Some(effect) = effects.into_iter().next() {
+        state.pending = None;
+        if can_show {
+            show_effect(state, &effect, now);
+        } else {
+            defer(&mut state.pending, effect, now);
+            log_line(state, "nudge deferred");
+        }
+    } else {
+        expire_pending(&mut state.pending, now);
+        if can_show && let Some(effect) = take_live(&mut state.pending, now) {
+            show_effect(state, &effect, now);
+        }
+    }
+
+    let save_err = state
+        .runtime
+        .as_mut()
+        .and_then(|runtime| runtime.maybe_save(now, false));
+    if let Some(err) = save_err {
+        log_line(state, &err);
+    }
+    refresh_today(state, now);
+}
+
+/// Current local wall clock for an engine tick.
+///
+/// `GetLocalTime` supplies the local calendar fields used for logical days,
+/// weekdays and quiet hours; Unix seconds come from the system clock for
+/// interval arithmetic (cooldowns, snoozes, recency windows).
+fn current_now() -> Now {
+    // SAFETY: GetLocalTime has no preconditions and returns SYSTEMTIME by value.
+    let st = unsafe { GetLocalTime() };
+    let local = LocalDateTime {
+        year: i32::from(st.wYear),
+        month: st.wMonth.clamp(1, 12) as u8,
+        day: st.wDay.clamp(1, 31) as u8,
+        hour: st.wHour.min(23) as u8,
+        minute: st.wMinute.min(59) as u8,
+        second: st.wSecond.min(59) as u8,
+    };
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs().min(i64::MAX as u64) as i64);
+    Now::new(unix, local)
+}
+
+/// Current inputs to the card show gate.
+fn show_gate(state: &AppState) -> ShowGate {
+    ShowGate {
+        paused: state.is_paused(),
+        locked: state.locked,
+        suspended: state.suspended,
+        session_active: state.session_active,
+        notification_state: state.activity.notification_state,
+        foreground_fullscreen: state
+            .activity
+            .foreground
+            .as_ref()
+            .is_some_and(|app| app.is_fullscreen),
+    }
+}
+
+/// Handles queued events from the visible card. Terminal events record the
+/// rule action or dismissal and drop the handle; preview cards are ignored by
+/// the engine. A card that silently outlives its auto-dismiss is cleaned up.
+fn poll_card(state: &mut AppState, wall: Now, now: Instant) {
+    let Some(card) = state.active_card.as_ref() else {
+        return;
+    };
+    let Some(event) = card.handle.try_recv() else {
+        if now.saturating_duration_since(card.shown_at) > CARD_VISIBLE_LIMIT {
+            state.active_card = None;
+            log_line(state, "card cleaned up (stale)");
+        }
+        return;
+    };
+    let Some(card) = state.active_card.take() else {
+        return;
+    };
+    let CardCtx {
+        handle,
+        rule_id,
+        shown_at,
+        preview,
+    } = card;
+    // The card emitted its terminal event; join its GUI thread now.
+    drop(handle);
+    if preview {
+        log_line(state, "preview card closed");
+        return;
+    }
+    let Some(rule_id) = rule_id else {
+        return;
+    };
+    let latency_ms = now
+        .saturating_duration_since(shown_at)
+        .as_millis()
+        .min(u128::from(u32::MAX)) as u32;
+    // (log line, pending rule to drop, drop all pending)
+    let (line, drop_rule, drop_all) = {
+        let Some(runtime) = state.runtime.as_mut() else {
+            return;
+        };
+        let outcome = match event {
+            CardEvent::Button(id) => match id.as_str() {
+                BTN_BACK_TO_IT => {
+                    runtime
+                        .engine_mut()
+                        .record_action(&rule_id, Action::BackToIt);
+                    ("card action=back_to_it".to_owned(), None, false)
+                }
+                BTN_FIVE_MORE => {
+                    runtime.engine_mut().snooze(&rule_id, 5, wall);
+                    runtime
+                        .engine_mut()
+                        .record_action(&rule_id, Action::Snoozed);
+                    ("card action=five_more".to_owned(), Some(rule_id), false)
+                }
+                BTN_DONE => {
+                    runtime
+                        .engine_mut()
+                        .record_action(&rule_id, Action::DoneForToday);
+                    ("card action=done".to_owned(), None, true)
+                }
+                _ => ("card action=unknown".to_owned(), None, false),
+            },
+            CardEvent::Dismissed | CardEvent::TimedOut => {
+                let code = if matches!(event, CardEvent::Dismissed) {
+                    "dismissed"
+                } else {
+                    "timed_out"
+                };
+                runtime
+                    .engine_mut()
+                    .record_dismiss(&rule_id, latency_ms, wall);
+                (
+                    format!("card outcome={code} latency_ms={latency_ms}"),
+                    None,
+                    false,
+                )
+            }
+        };
+        runtime.mark_dirty();
+        outcome
+    };
+    // "Done for today" silences every nudge; a snooze drops a deferred nudge
+    // for the same rule so it cannot fire during the five minutes.
+    if drop_all {
+        state.pending = None;
+    } else if let Some(rule_id) = drop_rule
+        && state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.effect.rule_id == rule_id)
+    {
+        state.pending = None;
+    }
+    log_line(state, &line);
+}
+
+/// Shows the card for `effect` using the current rule status for usage stats.
+fn show_effect(state: &mut AppState, effect: &Effect, now: Instant) {
+    let spec = match state.runtime.as_ref() {
+        Some(runtime) => {
+            let config = runtime.engine().config();
+            let label = rule_label(config, &effect.rule_id);
+            let (used, limit) = runtime
+                .engine()
+                .rule_status_for(&effect.rule_id)
+                .map_or((0, 1), |status| (status.usage_sec, status.limit_sec));
+            card_spec(card_content(
+                effect.trigger,
+                effect.level,
+                &label,
+                used,
+                limit,
+            ))
+        }
+        None => return,
+    };
+    match show_card(state, spec, Some(effect.rule_id.clone()), false, now) {
+        Ok(()) => {
+            let line = format!(
+                "nudge shown rule={} trigger={} level={}",
+                effect.rule_id,
+                trigger_code(effect.trigger),
+                effect.level
+            );
+            log_line(state, &line);
+        }
+        Err(_) => log_line(state, "card show failed"),
+    }
+}
+
+/// Shows `spec` as the single active card (dropping any previous handle).
+fn show_card(
+    state: &mut AppState,
+    spec: CardSpec,
+    rule_id: Option<String>,
+    preview: bool,
+    now: Instant,
+) -> Result<(), SurfaceError> {
+    let handle = CardHandle::show(spec, |_event| {})?;
+    state.active_card = Some(CardCtx {
+        handle,
+        rule_id,
+        shown_at: now,
+        preview,
+    });
+    Ok(())
 }
 
 /// Synchronous re-read after resume/unlock/pause changes (never counts as a tick).
@@ -493,7 +854,7 @@ fn set_foreground(state: &mut AppState, snapshot: AppSnapshot) {
     if state.activity.foreground.as_ref() == Some(&snapshot) {
         return;
     }
-    if state.log.is_some() {
+    if state.log.enabled() {
         // Titles are untrusted in-memory data: only log whether one exists.
         let detail = format!(
             "fg exe={} pid={} class={} fullscreen={} has_title={}",
@@ -529,6 +890,7 @@ fn refresh_activity(state: &mut AppState) {
 /// Keeps the tray icon and tooltip in sync; only sends NIM_MODIFY when the
 /// tooltip text actually changed (TrayIcon compares against the last applied tip).
 fn refresh_tray(state: &mut AppState) {
+    let site = current_site(state, Instant::now());
     let desired = tray::tooltip_text(
         state.is_paused(),
         state
@@ -536,6 +898,7 @@ fn refresh_tray(state: &mut AppState) {
             .foreground
             .as_ref()
             .map(|app| app.exe.as_str()),
+        site.as_deref(),
     );
     state.desired_tip.clone_from(&desired);
     let added = match state.tray.as_mut() {
@@ -561,16 +924,34 @@ fn refresh_tray(state: &mut AppState) {
 fn on_tray_message(state: &mut AppState, lparam: LPARAM) {
     // Classic Shell_NotifyIcon callback: lParam is the mouse message.
     let mouse_message = (lparam.0 as u32) & 0xFFFF;
-    if mouse_message != WM_RBUTTONUP && mouse_message != WM_CONTEXTMENU {
-        // Left click intentionally does nothing in the spike.
+    if mouse_message == WM_LBUTTONUP {
+        open_today(state);
         return;
     }
+    if mouse_message != WM_RBUTTONUP && mouse_message != WM_CONTEXTMENU {
+        return;
+    }
+    let autostart_enabled = autostart::is_autostart_enabled().unwrap_or(false);
     let Some(tray) = state.tray.as_ref() else {
         return;
     };
-    match tray.show_menu(state.is_paused()) {
+    // The popup runs with TPM_RETURNCMD, so the chosen command id comes back
+    // directly; WM_COMMAND from any other menu source uses the same dispatch.
+    let command = tray.show_menu(state.is_paused(), autostart_enabled);
+    handle_menu_command(state, command);
+}
+
+/// Dispatches a tray menu command id.
+fn handle_menu_command(state: &mut AppState, command: u32) {
+    match command {
+        tray::MENU_TODAY => open_today(state),
         tray::MENU_PAUSE => toggle_pause(state, Instant::now()),
-        tray::MENU_EXIT => quit(0),
+        tray::MENU_RELOAD_CONFIG => reload_config(state),
+        tray::MENU_OPEN_CONFIG => open_config_folder(state),
+        tray::MENU_AUTOSTART => toggle_autostart(state),
+        tray::MENU_NUDGE_NOW => nudge_me_now(state),
+        tray::MENU_STOP_TODAY => stop_for_today(state),
+        tray::MENU_EXIT => exit_app(state),
         _ => {}
     }
 }
@@ -578,8 +959,13 @@ fn on_tray_message(state: &mut AppState, lparam: LPARAM) {
 fn toggle_pause(state: &mut AppState, now: Instant) {
     state.paused_until = toggled_pause(now, state.paused_until);
     let paused = state.paused_until.is_some();
+    if paused {
+        // Hide any visible card immediately; closing it is not a user dismissal.
+        state.active_card = None;
+    }
     refresh_activity(state);
     refresh_tray(state);
+    refresh_today(state, Instant::now());
     log_line(
         state,
         if paused {
@@ -588,6 +974,231 @@ fn toggle_pause(state: &mut AppState, now: Instant) {
             "resumed by user"
         },
     );
+}
+
+/// Persists the snapshot immediately (best effort, never panics).
+fn persist_now(state: &mut AppState) {
+    let err = state
+        .runtime
+        .as_mut()
+        .and_then(|runtime| runtime.maybe_save(Instant::now(), true));
+    if let Some(err) = err {
+        log_line(state, &err);
+    }
+}
+
+/// Site for the tray tooltip: only a browser with a fresh, focused extension
+/// observation. Never includes URLs or titles.
+fn current_site(state: &AppState, now: Instant) -> Option<String> {
+    let exe = state.activity.foreground.as_ref()?.exe.as_str();
+    let ext = state.ext.as_ref()?;
+    let ext = bridge::lock(ext);
+    bridge::effective_site(exe, &ext, now).map(str::to_owned)
+}
+
+/// Builds the Today-window view model from current activity and rule status.
+fn today_model(state: &AppState, now: Instant) -> TodayViewModel {
+    let current = match state.activity.foreground.as_ref() {
+        Some(app) => match current_site(state, now) {
+            Some(site) => format!("{} · {}", app.exe, site),
+            None => app.exe.clone(),
+        },
+        None => "No activity".to_owned(),
+    };
+    let (rules, note) = match state.runtime.as_ref() {
+        Some(runtime) => {
+            let config = runtime.engine().config();
+            let rules = runtime
+                .engine()
+                .rule_status()
+                .into_iter()
+                .map(|status| TodayRule {
+                    label: rule_label(config, &status.rule_id),
+                    id: status.rule_id,
+                    used_sec: status.usage_sec,
+                    limit_sec: status.limit_sec,
+                    give_ins: status.give_ins,
+                    level: status.level,
+                })
+                .collect();
+            let note = runtime
+                .config_error()
+                .map(|label| format!("Config error ({label}) — using defaults"));
+            (rules, note)
+        }
+        None => (Vec::new(), None),
+    };
+    TodayViewModel {
+        current,
+        paused: state.is_paused(),
+        note,
+        rules,
+    }
+}
+
+/// Opens the Today window, or refreshes it when already open.
+fn open_today(state: &mut AppState) {
+    if state.runtime.is_none() {
+        log_line(state, "today open skipped (no runtime)");
+        return;
+    }
+    if let Some(handle) = state.today.as_ref() {
+        if handle.is_open() {
+            handle.update(today_model(state, Instant::now()));
+            log_line(state, "today refreshed");
+            return;
+        }
+        state.today = None;
+    }
+    let model = today_model(state, Instant::now());
+    match TodayWindow::show(model) {
+        Ok(handle) => {
+            state.today = Some(handle);
+            log_line(state, "today opened");
+        }
+        Err(_) => log_line(state, "today open failed"),
+    }
+}
+
+/// Pushes the current view model into the open Today window, or drops the
+/// handle once the user closed the window.
+fn refresh_today(state: &mut AppState, now: Instant) {
+    let Some(handle) = state.today.as_ref() else {
+        return;
+    };
+    if !handle.is_open() {
+        state.today = None;
+        log_line(state, "today closed");
+        return;
+    }
+    if state.runtime.is_some() {
+        handle.update(today_model(state, now));
+    }
+}
+
+fn reload_config(state: &mut AppState) {
+    let Some(runtime) = state.runtime.as_mut() else {
+        return;
+    };
+    let (ok, line) = match runtime.reload_config() {
+        Ok(()) => (true, "config reloaded".to_owned()),
+        Err(err) => (
+            false,
+            format!("config reload failed ({}): {}", err.label, err.detail),
+        ),
+    };
+    log_line(state, &line);
+    if !ok && let Some(tray) = state.tray.as_mut() {
+        tray.show_balloon("StillOnTask", "Config error — keeping previous rules");
+    }
+    refresh_today(state, Instant::now());
+}
+
+fn open_config_folder(state: &mut AppState) {
+    let paths = match AppPaths::from_env() {
+        Ok(paths) => paths,
+        Err(err) => {
+            log_line(state, &err);
+            return;
+        }
+    };
+    if let Err(err) = std::fs::create_dir_all(&paths.root) {
+        log_line(
+            state,
+            &format!("open config folder: create dir failed: {err}"),
+        );
+        return;
+    }
+    match open_folder(&paths.root) {
+        Ok(()) => log_line(state, "config folder opened"),
+        Err(err) => log_line(state, &format!("open config folder failed: {err}")),
+    }
+}
+
+/// Opens `path` in Explorer through `ShellExecuteW` (no child process of ours).
+fn open_folder(path: &Path) -> Result<(), String> {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call;
+    // the "open" verb on a directory launches Explorer with no parameters.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW returned {code}"))
+    }
+}
+
+/// Flips the per-user auto-start entry; only an explicit menu click enables it.
+fn toggle_autostart(state: &mut AppState) {
+    let enabled = autostart::is_autostart_enabled().unwrap_or(false);
+    let exe = match std::env::current_exe() {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(err) => {
+            log_line(state, &format!("autostart: current exe unavailable: {err}"));
+            return;
+        }
+    };
+    match autostart::set_autostart(!enabled, &exe) {
+        Ok(()) => log_line(
+            state,
+            if enabled {
+                "autostart disabled"
+            } else {
+                "autostart enabled"
+            },
+        ),
+        Err(err) => log_line(state, &format!("autostart update failed: {err}")),
+    }
+}
+
+fn nudge_me_now(state: &mut AppState) {
+    if state.runtime.is_none() {
+        return;
+    }
+    let gate = show_gate(state);
+    if !show_allowed(&gate) {
+        log_line(state, "preview skipped (gate closed)");
+        return;
+    }
+    // Only one card at a time: the preview replaces any visible card.
+    state.active_card = None;
+    let spec = preview_card_spec();
+    match show_card(state, spec, None, true, Instant::now()) {
+        Ok(()) => log_line(state, "preview shown"),
+        Err(_) => log_line(state, "preview show failed"),
+    }
+}
+
+fn stop_for_today(state: &mut AppState) {
+    if let Some(runtime) = state.runtime.as_mut() {
+        runtime.engine_mut().stop_for_today();
+        runtime.mark_dirty();
+    }
+    state.pending = None;
+    if state.active_card.is_some() {
+        state.active_card = None;
+    }
+    refresh_today(state, Instant::now());
+    log_line(state, "stopped for today");
+}
+
+fn exit_app(state: &mut AppState) {
+    persist_now(state);
+    quit(0);
 }
 
 fn restart_timer(hwnd: HWND) {
@@ -602,7 +1213,9 @@ fn on_power_broadcast(state: &mut AppState, event: u32) -> LRESULT {
     match event {
         PBT_APMSUSPEND => {
             state.suspended = true;
+            state.active_card = None;
             refresh_activity(state);
+            persist_now(state);
             flush_log(state);
             log_line(state, "suspending");
             LRESULT(1)
@@ -679,21 +1292,16 @@ fn finish_benchmark(state: &mut AppState) {
     quit(code);
 }
 
-fn log_line(state: &mut AppState, line: &str) {
-    if let Some(file) = state.log.as_mut() {
-        let _ = writeln!(file, "{line}");
-        let _ = file.flush();
-    }
+fn log_line(state: &AppState, line: &str) {
+    state.log.line(line);
 }
 
-fn flush_log(state: &mut AppState) {
-    if let Some(file) = state.log.as_mut() {
-        let _ = file.flush();
-    }
+fn flush_log(state: &AppState) {
+    state.log.flush();
 }
 
-fn log_tick(state: &mut AppState) {
-    if state.log.is_none() {
+fn log_tick(state: &AppState) {
+    if !state.log.enabled() {
         return;
     }
     let line = {

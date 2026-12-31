@@ -113,14 +113,24 @@ pub enum PipeError {
     Unavailable,
 
     /// `FILE_FLAG_FIRST_PIPE_INSTANCE` refused creation because the name already
-    /// exists (Win32 reports this as `ERROR_ACCESS_DENIED`). Never retry without
-    /// the flag.
+    /// exists (Win32 reports this as `ERROR_ACCESS_DENIED` or `ERROR_PIPE_BUSY`).
+    /// Never retry without the flag.
     #[error("pipe name already exists (first-instance check failed)")]
     AlreadyExists,
 
     /// The pipe name was empty, too long or contained a NUL byte.
     #[error("invalid pipe name")]
     InvalidName,
+
+    /// The peer process failed identity verification (unexpected executable
+    /// image name, different Windows session, or its identity could not be
+    /// read). The connection is closed; the failure is fail-closed.
+    #[error("pipe peer verification failed")]
+    PeerRejected,
+
+    /// The pipe hub was stopped (or dropped) before a client could be accepted.
+    #[error("pipe hub is stopped")]
+    Closed,
 
     /// Any other Win32 failure. `op` is a static label, `code` a Win32 error.
     #[error("pipe {op} failed (win32 error {code})")]

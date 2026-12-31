@@ -14,11 +14,12 @@ use sot_bridge::{
 };
 
 const EXE: &str = env!("CARGO_BIN_EXE_stillontask-nm");
-/// Must match the placeholder allowlist compiled into the binary (`auth.rs`).
-const DEV_ORIGIN: &str = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/";
+/// Must match the pinned allowlist compiled into the binary (`auth.rs`).
+const PINNED_ORIGIN: &str = "chrome-extension://gmhmgdaeinjaaajfejdjidgeclaemmjb/";
 const OTHER_ORIGIN: &str = "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/";
 const PIPE_ENV: &str = "STILLONTASK_PIPE_NAME";
-const ORIGIN_ENV: &str = "STILLONTASK_DEV_ORIGIN";
+const ORIGIN_ENV: &str = "STILLONTASK_PINNED_ORIGIN";
+const ALLOW_TEST_SERVER_ENV: &str = "STILLONTASK_ALLOW_TEST_SERVER";
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -39,9 +40,30 @@ fn host_command() -> Command {
     let mut cmd = Command::new(EXE);
     cmd.env_remove(ORIGIN_ENV)
         .env_remove(PIPE_ENV)
+        .env_remove(ALLOW_TEST_SERVER_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    cmd
+}
+
+/// Image base name of this integration-test binary: the pipe server in these
+/// tests, accepted by the debug host only when `STILLONTASK_ALLOW_TEST_SERVER`
+/// lists it.
+fn test_server_image() -> String {
+    std::env::current_exe()
+        .expect("current exe")
+        .file_name()
+        .expect("exe file name")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `host_command` that lets the debug host accept this test binary as the pipe
+/// server (replaces the production `stillontask.exe` server image check).
+fn host_command_with_test_server() -> Command {
+    let mut cmd = host_command();
+    cmd.env(ALLOW_TEST_SERVER_ENV, test_server_image());
     cmd
 }
 
@@ -79,7 +101,7 @@ fn missing_app_yields_one_app_not_running_frame_and_exit_zero() {
     }
     let pipe = unique_pipe("absent");
     let child = host_command()
-        .arg(DEV_ORIGIN)
+        .arg(PINNED_ORIGIN)
         .arg("--parent-window=0")
         .env(PIPE_ENV, &pipe)
         .spawn()
@@ -112,8 +134,8 @@ fn hello_ack_and_observations_relay_between_stdio_and_pipe() {
     }
     let pipe = unique_pipe("relay");
     let server = PipeServer::bind(&pipe).expect("bind test pipe");
-    let mut child = host_command()
-        .arg(DEV_ORIGIN)
+    let mut child = host_command_with_test_server()
+        .arg(PINNED_ORIGIN)
         .arg("--parent-window=0")
         .env(PIPE_ENV, &pipe)
         .spawn()
@@ -176,8 +198,8 @@ fn clean_stdin_eof_without_frames_exits_zero_and_writes_nothing() {
     }
     let pipe = unique_pipe("eof");
     let server = PipeServer::bind(&pipe).expect("bind test pipe");
-    let mut child = host_command()
-        .arg(DEV_ORIGIN)
+    let mut child = host_command_with_test_server()
+        .arg(PINNED_ORIGIN)
         .env(PIPE_ENV, &pipe)
         .spawn()
         .unwrap();
@@ -203,8 +225,8 @@ fn observation_before_hello_yields_host_error_and_exit_two() {
     }
     let pipe = unique_pipe("nohello");
     let server = PipeServer::bind(&pipe).expect("bind test pipe");
-    let mut child = host_command()
-        .arg(DEV_ORIGIN)
+    let mut child = host_command_with_test_server()
+        .arg(PINNED_ORIGIN)
         .env(PIPE_ENV, &pipe)
         .spawn()
         .unwrap();
@@ -238,8 +260,8 @@ fn non_increasing_seq_yields_host_error_and_exit_two() {
     }
     let pipe = unique_pipe("seq");
     let server = PipeServer::bind(&pipe).expect("bind test pipe");
-    let mut child = host_command()
-        .arg(DEV_ORIGIN)
+    let mut child = host_command_with_test_server()
+        .arg(PINNED_ORIGIN)
         .env(PIPE_ENV, &pipe)
         .spawn()
         .unwrap();
@@ -287,8 +309,8 @@ fn oversized_stdin_frame_yields_host_error_and_exit_two() {
     }
     let pipe = unique_pipe("oversize");
     let server = PipeServer::bind(&pipe).expect("bind test pipe");
-    let mut child = host_command()
-        .arg(DEV_ORIGIN)
+    let mut child = host_command_with_test_server()
+        .arg(PINNED_ORIGIN)
         .env(PIPE_ENV, &pipe)
         .spawn()
         .unwrap();
@@ -323,8 +345,8 @@ fn invalid_json_inside_a_valid_frame_yields_host_error_and_exit_two() {
     }
     let pipe = unique_pipe("badjson");
     let server = PipeServer::bind(&pipe).expect("bind test pipe");
-    let mut child = host_command()
-        .arg(DEV_ORIGIN)
+    let mut child = host_command_with_test_server()
+        .arg(PINNED_ORIGIN)
         .env(PIPE_ENV, &pipe)
         .spawn()
         .unwrap();
@@ -351,9 +373,56 @@ fn invalid_json_inside_a_valid_frame_yields_host_error_and_exit_two() {
 }
 
 #[test]
+fn untrusted_pipe_server_image_is_reported_as_host_error() {
+    if !require_debug_override() {
+        return;
+    }
+    let pipe = unique_pipe("untrusted-server");
+    let server = PipeServer::bind(&pipe).expect("bind test pipe");
+    // No STILLONTASK_ALLOW_TEST_SERVER: the host accepts only `stillontask.exe`
+    // as the pipe server, so this test binary is rejected before any relay.
+    let child = host_command()
+        .arg(PINNED_ORIGIN)
+        .env(PIPE_ENV, &pipe)
+        .spawn()
+        .unwrap();
+
+    let server_thread = thread::spawn(move || {
+        let conn = server.accept().expect("accept host");
+        // The host verified the server image, rejected it and closed the pipe.
+        let _ = conn.recv_frame::<ClientMessage>();
+    });
+
+    let output = child.wait_with_output().unwrap();
+    server_thread.join().expect("server thread");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut cursor = Cursor::new(output.stdout);
+    let frame = HostMessage::read_from(&mut cursor).expect("status frame");
+    assert_eq!(
+        frame,
+        HostMessage::Status(Status::new(StatusCode::HostError))
+    );
+    assert_eq!(
+        HostMessage::read_from_or_eof(&mut cursor).unwrap(),
+        None,
+        "exactly one frame"
+    );
+}
+
+#[test]
 fn forbidden_origin_exits_three_with_empty_stdout() {
     for args in [
         vec![OTHER_ORIGIN, "--parent-window=0"],
+        // The old placeholder ID is not the pinned ID.
+        vec!["chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"],
+        // Pinned ID with an extra path segment or uppercase letters is not pinned.
+        vec!["chrome-extension://gmhmgdaeinjaaajfejdjidgeclaemmjb/extra/"],
+        vec!["chrome-extension://GMHMGDAEINJAAJFEJDJIDGECLAEMMJB/"],
         vec!["chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"], // 31 chars
         vec!["C:\\some\\manifest.json", "unlisted@example.invalid"],
         vec![], // no arguments at all

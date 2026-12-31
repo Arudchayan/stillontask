@@ -6,9 +6,11 @@
 //! 1. Authorise the caller from argv (Chromium origin or Firefox add-on ID)
 //!    against a compiled allowlist. Unauthorised callers get exit code 3 and
 //!    nothing on stdout.
-//! 2. Connect to `\\.\pipe\StillOnTask.<user SID>` within 500 ms. If the app is
-//!    not running, write one `status: app_not_running` frame to stdout, flush and
-//!    exit 0.
+//! 2. Connect to `\\.\pipe\StillOnTask.<user SID>` within 500 ms and verify the
+//!    server process (image base name `stillontask.exe`, same Windows session).
+//!    If the app is not running, write one `status: app_not_running` frame to
+//!    stdout, flush and exit 0. A server that fails verification is reported as
+//!    `status: host_error` and the pipe is closed.
 //! 3. Otherwise relay frames between browser stdio and the pipe: stdin → pipe
 //!    (validated: first frame `hello`, then `observation` with increasing `seq`;
 //!    length capped at 16 KiB by the bridge), pipe → stdout (validated as
@@ -37,8 +39,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use sot_bridge::{
-    BridgeError, ClientMessage, HostMessage, PipeClient, PipeError, SeqGuard, Status, StatusCode,
-    read_frame_or_eof, write_frame,
+    BridgeError, ClientMessage, HostMessage, PeerPolicy, PipeClient, PipeError, SeqGuard, Status,
+    StatusCode, read_frame_or_eof, write_frame,
 };
 
 use crate::auth::authorize_process_args;
@@ -57,6 +59,12 @@ const CONNECT_TIMEOUT_MS: u32 = 500;
 /// Release builds never read it.
 #[cfg(debug_assertions)]
 const PIPE_NAME_ENV: &str = "STILLONTASK_PIPE_NAME";
+
+/// Debug-build-only extra server image names (semicolon-separated base names)
+/// accepted by the server verification, so integration tests can serve the pipe
+/// from the test binary. Release builds never read it.
+#[cfg(debug_assertions)]
+const ALLOW_TEST_SERVER_ENV: &str = "STILLONTASK_ALLOW_TEST_SERVER";
 
 fn main() -> ExitCode {
     install_panic_hook();
@@ -93,15 +101,46 @@ fn run() -> u8 {
     let Some(pipe_name) = resolve_pipe_name() else {
         return report_status_and_exit(StatusCode::AppNotRunning);
     };
-    let client = match PipeClient::connect(&pipe_name, CONNECT_TIMEOUT_MS) {
+    let client = match connect_to_tray(&pipe_name) {
         Ok(client) => client,
         // App closed / pipe missing / server busy for the whole budget.
         Err(PipeError::Unavailable) => return report_status_and_exit(StatusCode::AppNotRunning),
-        // Any other connect failure (e.g. access denied) is reported as a host error.
+        // Peer verification failure, access denied, etc.: never relay to a pipe
+        // whose server is not the StillOnTask tray image.
         Err(_) => return report_status_and_exit(StatusCode::HostError),
     };
 
     relay(client)
+}
+
+/// Policy for verifying the tray end of the pipe: production accepts only
+/// `stillontask.exe` in the same session. Debug builds additionally accept the
+/// image base names listed in `STILLONTASK_ALLOW_TEST_SERVER` (the host
+/// integration tests run the pipe server from the test binary).
+fn connect_policy() -> PeerPolicy {
+    #[cfg(debug_assertions)]
+    {
+        let mut policy = PeerPolicy::client_default();
+        if let Ok(extra) = std::env::var(ALLOW_TEST_SERVER_ENV) {
+            policy.allowed_images.extend(
+                extra
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty() && !name.contains(['\\', '/']))
+                    .map(str::to_owned),
+            );
+        }
+        policy
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        PeerPolicy::client_default()
+    }
+}
+
+/// Connects to the tray pipe and verifies the server process image and session.
+fn connect_to_tray(pipe_name: &str) -> Result<PipeClient, PipeError> {
+    PipeClient::connect_verified_with_policy(pipe_name, CONNECT_TIMEOUT_MS, &connect_policy())
 }
 
 /// Pipe name: test override in debug builds, otherwise the per-user SID name.

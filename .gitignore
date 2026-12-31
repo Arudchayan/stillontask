@@ -1,4 +1,5 @@
 /target
+/dist/
 **/*.rs.bk
 companion/node_modules/
 companion/.output/

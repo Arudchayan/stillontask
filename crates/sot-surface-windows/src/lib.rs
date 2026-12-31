@@ -1,4 +1,16 @@
-//! StillOnTask no-activate nudge card (spike S4): pure Win32/GDI, no framework.
+//! StillOnTask Win32/GDI surfaces: the no-activate nudge card (spike S4) and
+//! the alpha Today window. Pure Win32/GDI, no framework, no WebView.
+//!
+//! # Today window
+//!
+//! [`TodayWindow::show`] opens one calm, activatable window (title
+//! `StillOnTask — Today`) on its own GUI thread and returns a [`TodayHandle`].
+//! The tray keeps the handle, pushes fresh [`TodayViewModel`] snapshots with
+//! [`TodayHandle::update`], checks [`TodayHandle::is_open`], and calls
+//! [`TodayWindow::show`] again after the user closes the window. The pure
+//! formatting and layout live in [`today_layout`].
+//!
+//! # Card
 //!
 //! Two layers:
 //!
@@ -51,6 +63,8 @@
 pub mod card;
 pub mod layout;
 pub mod spec;
+pub mod today;
+pub mod today_layout;
 
 pub use card::{CardHandle, enable_per_monitor_dpi};
 pub use layout::{
@@ -60,4 +74,10 @@ pub use layout::{
 };
 pub use spec::{
     CardButton, CardEvent, CardSpec, Color, DEFAULT_ACCENT, MAX_BUTTONS, Placement, SurfaceError,
+};
+pub use today::{TodayHandle, TodayWindow};
+pub use today_layout::{
+    EMPTY_RULES_MESSAGE, RuleRow, TextSlot, TodayLayout, TodayRule, TodayViewModel, bar_fill_width,
+    ellipsize, empty_rules_message, format_duration, format_signed_duration, format_used_limit,
+    level_name, more_rules_text, status_label,
 };

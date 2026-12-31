@@ -1,0 +1,53 @@
+# StillOnTask configuration — example for schema 1 (pre-alpha).
+#
+# Copy this file to %LOCALAPPDATA%\StillOnTask\config.toml and edit it there.
+# Parsing is strict: unknown keys are rejected and "schema = 1" is the only
+# supported schema. This file parses with the sot-core config parser.
+#
+# Tone levels: 0 Quiet (observe only) · 1 Gentle · 2 Coach.
+# (3 Snarky and 4 Savage are 18+ opt-in levels planned after the alpha.)
+
+schema = 1
+
+[app]
+reset_hour = 4              # logical day rolls over at 04:00 local time
+idle_threshold_sec = 60     # no keyboard/mouse input for this long = idle
+level = 1                   # default tone for rules that omit "level"
+
+# Inside quiet hours, nudge levels are clamped to max_level. The window may
+# cross midnight; start is inclusive, end is exclusive.
+[app.quiet_hours]
+start = "22:30"
+end = "07:00"
+max_level = 1
+
+# Named groups of registrable base domains (no URLs, paths or ports).
+[groups.social]
+domains = ["x.com", "twitter.com"]
+
+# 30 minutes a day across the social group. Starts Gentle (level 1); reopening
+# after the limit may escalate one step, up to Coach (ceiling = 2).
+[[rules]]
+id = "social-30"
+target = { kind = "group", name = "social" }
+daily_limit_sec = 1800
+level = 1
+ceiling = 2
+escalate_on_reopen = true
+
+# YouTube on weekdays: 45 minutes a day, Coach (level 2) from the first nudge.
+# Weekdays use the logical day (reset_hour), listed lowercase.
+[[rules]]
+id = "youtube-45-weekdays"
+target = { kind = "site", domain = "youtube.com" }
+daily_limit_sec = 2700
+weekdays = ["mon", "tue", "wed", "thu", "fri"]
+level = 2
+
+# Rules can also target a foreground executable by name (no path). Rules are
+# disabled without deleting them with "enabled = false". Uncomment to try:
+# [[rules]]
+# id = "discord-20"
+# target = { kind = "app", exe = "discord.exe" }
+# daily_limit_sec = 1200
+# enabled = false

@@ -11,7 +11,9 @@
 //! * [`frame`] — 4-byte little-endian length prefix + UTF-8 JSON, 16 KiB cap
 //! * [`protocol`] — `Hello` / `Observation` / `HelloAck` / `Status` and validation
 //! * [`domain`] — [`validate_domain`] shape checks for reported domains
-//! * [`pipe`] — Windows named-pipe client/server (not available on other targets)
+//! * [`pipe`] — Windows named-pipe client/server, multi-client [`PipeHub`],
+//!   current-user-only DACL and peer image/session verification (not available
+//!   on other targets)
 
 pub mod domain;
 pub mod error;
@@ -33,7 +35,7 @@ pub use protocol::{
 };
 
 #[cfg(windows)]
-pub use pipe::{PipeClient, PipeServer};
+pub use pipe::{PeerPolicy, PipeClient, PipeHub, PipeServer, VerifiedClient};
 
 /// Prefix shared by every StillOnTask named pipe.
 pub const PIPE_PREFIX: &str = r"\\.\pipe\StillOnTask.";

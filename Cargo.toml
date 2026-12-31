@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/sot-core",
+    "crates/sot-copy",
     "crates/sot-store",
     "crates/sot-bridge",
     "crates/sot-platform-windows",

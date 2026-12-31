@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  windows:
+    name: Windows (lint, test, build, companion)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: companion/package-lock.json
+
+      # Toolchain is installed with rustup directly so no third-party toolchain
+      # action has to be trusted or pinned by branch name.
+      - name: Install Rust stable with rustfmt and clippy
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (workspace, all targets, warnings are errors)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release -p stillontask -p stillontask-nm
+
+      - name: Install companion dependencies
+        working-directory: companion
+        run: npm ci
+
+      - name: Companion unit tests
+        working-directory: companion
+        run: npm test
+
+      - name: Companion typecheck
+        working-directory: companion
+        run: npm run typecheck
+
+      - name: Companion build and manifest guard
+        working-directory: companion
+        run: |
+          npm run build
+          node scripts/check-manifest.mjs
+
+  portable:
+    name: Portable crates (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Test portable crates
+        run: cargo test -p sot-core -p sot-store -p sot-copy
+
+      - name: Check portable bridge library
+        run: cargo check -p sot-bridge --lib

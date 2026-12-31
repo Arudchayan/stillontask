@@ -14,27 +14,25 @@
 
 use std::fmt;
 
-/// Placeholder development origin: `chrome-extension://<32-char id>/`, where the
-/// ID is 32 characters from Chromium's `a`–`p` extension-ID alphabet (32 × `a`).
-///
-/// **Replace before release.** Pin the real Chrome Web Store ID (also used by
-/// Brave via the manifest `key`), the Edge Add-ons ID, and the Firefox add-on
-/// ID below, then rebuild. Never ship a development ID in a release installer,
-/// and never add a wildcard or prefix match.
-pub const DEV_CHROMIUM_ORIGIN: &str = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/";
+/// Pinned Chromium extension origin (`chrome-extension://<32-char id>/`). The ID
+/// is the first 16 bytes of SHA-256 over the DER SubjectPublicKeyInfo in
+/// `companion/scripts/extension-key.mjs`, each nibble mapped to `a`–`p`. The
+/// companion manifest carries the matching public `key`, so Chrome, Edge and
+/// Brave derive this same stable ID for the unpacked build (the private key is
+/// not stored in this repository).
+pub const PINNED_CHROMIUM_ORIGIN: &str = "chrome-extension://gmhmgdaeinjaaajfejdjidgeclaemmjb/";
 
 /// Compiled allowlist of Chromium-style extension origins
-/// (`chrome-extension://<32-char id>/`). Edge uses the `chrome-extension://`
-/// scheme as well, so Edge Add-ons IDs belong in this list too.
-///
-/// TODO(ids): replace the placeholder with the frozen store IDs, e.g.
-/// `&["chrome-extension://<chrome-web-store-id>/", "chrome-extension://<edge-add-ons-id>/"]`.
-pub const ALLOWED_ORIGINS: &[&str] = &[DEV_CHROMIUM_ORIGIN];
+/// (`chrome-extension://<32-char id>/`). Must stay in sync with
+/// [`PINNED_CHROMIUM_ORIGIN`] / `companion/scripts/extension-key.mjs`; the
+/// companion's `scripts/check-manifest.mjs` asserts this origin literal is
+/// present. Edge and Brave use the `chrome-extension://` scheme and the same
+/// pinned ID. Never add a wildcard or prefix match.
+pub const ALLOWED_ORIGINS: &[&str] = &[PINNED_CHROMIUM_ORIGIN];
 
 /// Compiled allowlist of Firefox add-on IDs (passed as `argv[2]`).
 ///
-/// TODO(ids): empty until the Firefox add-on ID is frozen, e.g.
-/// `&["companion@stillontask.example"]`.
+/// Empty until a Firefox add-on ID is frozen (Firefox is not wired yet).
 pub const ALLOWED_FIREFOX_EXTENSIONS: &[&str] = &[];
 
 /// Debug-build-only environment override for unpacked extensions whose ID has
@@ -166,8 +164,11 @@ fn debug_override_matches(env_override: Option<&str>, candidate: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn dev_chromium_id() -> String {
-        "a".repeat(32)
+    fn pinned_id() -> &'static str {
+        PINNED_CHROMIUM_ORIGIN
+            .strip_prefix("chrome-extension://")
+            .and_then(|rest| rest.strip_suffix('/'))
+            .expect("pinned origin shape")
     }
 
     fn other_chromium_origin() -> String {
@@ -180,7 +181,9 @@ mod tests {
 
     #[test]
     fn allowlists_use_canonical_shape() {
-        assert!(ALLOWED_ORIGINS.contains(&DEV_CHROMIUM_ORIGIN));
+        let id = pinned_id();
+        assert!(is_chromium_extension_id(id));
+        assert_eq!(ALLOWED_ORIGINS, [PINNED_CHROMIUM_ORIGIN]);
         assert!(ALLOWED_ORIGINS.iter().all(|origin| {
             origin
                 .strip_prefix("chrome-extension://")
@@ -197,19 +200,22 @@ mod tests {
     #[test]
     fn accepts_allowlisted_chromium_origin_with_optional_parent_window() {
         let expected = AuthorizedPeer::Chromium {
-            id: dev_chromium_id(),
+            id: pinned_id().to_owned(),
         };
         assert_eq!(
-            authorize(&to_args(&[DEV_CHROMIUM_ORIGIN]), None),
-            Ok(expected.clone())
-        );
-        assert_eq!(
-            authorize(&to_args(&[DEV_CHROMIUM_ORIGIN, "--parent-window=0"]), None),
+            authorize(&to_args(&[PINNED_CHROMIUM_ORIGIN]), None),
             Ok(expected.clone())
         );
         assert_eq!(
             authorize(
-                &to_args(&[DEV_CHROMIUM_ORIGIN, "--parent-window=123456"]),
+                &to_args(&[PINNED_CHROMIUM_ORIGIN, "--parent-window=0"]),
+                None
+            ),
+            Ok(expected.clone())
+        );
+        assert_eq!(
+            authorize(
+                &to_args(&[PINNED_CHROMIUM_ORIGIN, "--parent-window=123456"]),
                 None
             ),
             Ok(expected)
@@ -218,6 +224,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_or_malformed_chromium_origins() {
+        let origin = PINNED_CHROMIUM_ORIGIN;
         let other = other_chromium_origin();
         assert_eq!(
             authorize(&to_args(&[&other, "--parent-window=0"]), None),
@@ -225,15 +232,16 @@ mod tests {
         );
         // No prefix/loose matching: extra path, query, different scheme, bad IDs.
         for bad in [
-            format!("{DEV_CHROMIUM_ORIGIN}extra/"),
-            format!("{DEV_CHROMIUM_ORIGIN}?x=1"),
+            format!("{origin}extra/"),
+            format!("{origin}?x=1"),
+            format!("{origin}//"),
+            format!("chrome-extension://{}/", "a".repeat(32)), // placeholder ID is not pinned
+            format!("chrome-extension://{}/", pinned_id().to_uppercase()),
             "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/".to_owned(), // 31 chars
             "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab/".to_owned(), // 33 chars
             "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaz/".to_owned(), // 'z' outside a-p
-            "chrome-extension://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/".to_owned(),
             "edge-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/".to_owned(),
             "chrome-extension:///".to_owned(),
-            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa//".to_owned(),
         ] {
             let result = authorize(&to_args(&[&bad]), None);
             assert!(
@@ -258,8 +266,8 @@ mod tests {
             assert_eq!(authorize(&args, None), Err(AuthError::NotAllowed));
         }
         // A Chromium-style origin in argv[1] is never treated as a Firefox manifest path.
-        let chromium_id = dev_chromium_id();
-        let mixed = to_args(&[other_chromium_origin().as_str(), &chromium_id]);
+        let other = other_chromium_origin();
+        let mixed = to_args(&[other.as_str(), pinned_id()]);
         assert_eq!(authorize(&mixed, None), Err(AuthError::NotAllowed));
         // Manifest path without an add-on ID.
         assert_eq!(
@@ -296,7 +304,7 @@ mod tests {
             );
             // A different origin in the env var never authorises.
             assert_eq!(
-                authorize(&args, Some(DEV_CHROMIUM_ORIGIN)),
+                authorize(&args, Some(PINNED_CHROMIUM_ORIGIN)),
                 Err(AuthError::NotAllowed)
             );
             assert_eq!(authorize(&args, Some("")), Err(AuthError::NotAllowed));
@@ -324,7 +332,7 @@ mod tests {
     fn debug_override_never_authorizes_other_origins() {
         let other = other_chromium_origin();
         assert_eq!(
-            authorize(&to_args(&[&other]), Some(DEV_CHROMIUM_ORIGIN)),
+            authorize(&to_args(&[&other]), Some(PINNED_CHROMIUM_ORIGIN)),
             Err(AuthError::NotAllowed)
         );
     }

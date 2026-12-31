@@ -253,9 +253,10 @@ struct GlobalState {
 ///   * `FiveMinLeft` comes due on the first matching tick where a limit longer
 ///     than 5 minutes has at most 5 minutes left. It is skipped for the day if
 ///     `Warning80` was emitted less than 15 minutes earlier. For a 20-25
-///     minute limit the 5-minute mark comes first, so both fire, in that
-///     order; for limits of 30-99 minutes the warning is recent enough to skip
-///     the 5-minute nudge.
+///     minute limit the 5-minute mark comes first, and once `FiveMinLeft`
+///     fires (or is otherwise resolved) the 80 % warning is skipped so the
+///     user does not get two warnings a minute apart; for limits of 30-99
+///     minutes the 80 % warning is recent enough to skip the 5-minute nudge.
 ///   * `LimitReached` comes due on the first matching tick where usage is at
 ///     least the limit.
 ///   * `ThirdOpenIn10Min` comes due when a new open is the third open within
@@ -294,7 +295,10 @@ struct GlobalState {
 ///   action resets the backoff streak.
 /// * **Snooze.** Up to two snoozes per rule per day, each clamped to five
 ///   minutes. While a snooze is active no effect is emitted for that rule;
-///   counting continues.
+///   counting continues. Starting a snooze clears the rule's cooldown. When a
+///   snooze ends while the rule is still matching and usage has reached the
+///   limit, `ReopenAfterLimit` is armed even without a leave/re-enter, so
+///   "5 more minutes" is followed by another nudge when it expires.
 /// * **Stop for today.** Silences every effect until the next logical day;
 ///   counting and limit tracking continue, so an over-limit day still arms
 ///   `NextDayRestart`.
@@ -450,10 +454,6 @@ impl Engine {
             let rule = &self.config.rules[index];
             let state = &mut self.rules[index];
 
-            if state.snooze_until.is_some_and(|until| now.unix() >= until) {
-                state.snooze_until = None;
-            }
-
             let obs_matches = match &normalized {
                 Some(obs) => {
                     rule.enabled
@@ -464,13 +464,24 @@ impl Engine {
             };
             matched[index] = obs_matches;
             let is_open = obs_matches && !state.was_matching;
+            let snooze_expired = state.snooze_until.is_some_and(|until| now.unix() >= until);
+            if snooze_expired {
+                state.snooze_until = None;
+            }
             let usage_before = state.usage_sec;
             let limit = rule.daily_limit_sec;
 
+            let cutoff = now.unix().saturating_sub(OPEN_WINDOW_SEC);
+            // A snooze that ends while the user is still on an over-limit target
+            // counts as a reopen, even without a leave/re-enter in between. If the
+            // limit boundary itself has not fired yet, let that fire first at this
+            // tick instead of arming a reopen one second behind it.
+            if snooze_expired && obs_matches && state.limit_hit && usage_before >= limit {
+                state.pending_reopen = true;
+            }
             if obs_matches {
                 state.usage_sec = usage_before.saturating_add(1);
                 if is_open {
-                    let cutoff = now.unix().saturating_sub(OPEN_WINDOW_SEC);
                     state.open_times.retain(|&open| open >= cutoff);
                     state.open_times.push(now.unix());
                     if state.open_times.len() == OPENS_FOR_CHECKIN {
@@ -491,8 +502,12 @@ impl Engine {
                 continue;
             }
 
-            // 80 % warning: one-shot, only for limits of at least 20 minutes.
+            // 80 % warning: one-shot, only for limits of at least 20 minutes,
+            // and skipped once the five-minutes-left notice has fired (for
+            // 20–25 minute limits the 5-minute mark comes first and a warning
+            // a minute or two later would just be noise).
             if !state.warned_80
+                && !state.five_min_resolved
                 && limit >= WARNING_MIN_LIMIT_SEC
                 && u64::from(state.usage_sec) * 100 >= u64::from(limit) * 80
             {
@@ -608,6 +623,9 @@ impl Engine {
         }
         let minutes = minutes.min(MAX_SNOOZE_MINUTES);
         state.snooze_count += 1;
+        // The post-snooze re-check must be able to fire when the snooze ends,
+        // so the previous effect's cooldown does not carry across the pause.
+        state.cooldown_until = None;
         state.snooze_until = Some(
             now.unix()
                 .saturating_add(i64::from(minutes).saturating_mul(60)),

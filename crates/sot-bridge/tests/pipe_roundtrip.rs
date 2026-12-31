@@ -1,16 +1,39 @@
 //! Real named-pipe integration tests (Windows only, same process, two threads).
 #![cfg(windows)]
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sot_bridge::{
-    BridgeError, ClientMessage, Hello, HelloAck, HostMessage, Observation, PipeClient, PipeError,
-    PipeServer, Reason, Status, StatusCode, read_frame, write_frame,
+    BridgeError, ClientMessage, Hello, HelloAck, HostMessage, Observation, PeerPolicy, PipeClient,
+    PipeError, PipeHub, PipeServer, Reason, Status, StatusCode, VerifiedClient, read_frame,
+    read_frame_or_eof, write_frame,
 };
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// File name of this integration-test binary, e.g. `pipe_roundtrip-<hash>.exe`.
+fn test_exe_name() -> String {
+    std::env::current_exe()
+        .expect("current exe")
+        .file_name()
+        .expect("exe file name")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Test policy accepting this test binary as the peer (both client and server).
+fn test_peer_policy() -> PeerPolicy {
+    PeerPolicy::allow([test_exe_name()])
+}
+
+fn recv_within<T: Send + 'static>(rx: &mpsc::Receiver<T>, what: &str) -> T {
+    rx.recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
 
 /// Unique per-test pipe name (never reuses the production `StillOnTask.<SID>` name).
 fn unique_pipe_name(tag: &str) -> String {
@@ -292,4 +315,210 @@ fn connect_succeeds_after_a_delayed_bind() {
         .expect("send hello");
 
     server_thread.join().expect("server thread");
+}
+
+#[test]
+fn hub_serves_two_concurrent_clients_with_echo() {
+    let name = unique_pipe_name("hub-concurrent");
+    let hub = Arc::new(PipeHub::bind_with_policy(&name, test_peer_policy()).expect("bind hub"));
+    let server_hub = Arc::clone(&hub);
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let hub_thread = thread::spawn(move || {
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let client = server_hub.accept().expect("accept client");
+            accepted_tx.send(()).unwrap();
+            workers.push(thread::spawn(move || {
+                loop {
+                    let mut reader = &client;
+                    let Ok(payload) = read_frame_or_eof(&mut reader) else {
+                        break;
+                    };
+                    let Some(payload) = payload else {
+                        break;
+                    };
+                    let mut writer = &client;
+                    write_frame(&mut writer, &payload).expect("echo frame");
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().expect("echo worker");
+        }
+    });
+
+    // First client connects, is accepted, and stays open.
+    let first = PipeClient::connect_verified_with_policy(&name, 1500, &test_peer_policy())
+        .expect("first client");
+    recv_within(&accepted_rx, "first accept");
+    let hello = ClientMessage::Hello(Hello::new("0.1.0"));
+    first.send_frame(&hello).expect("send first frame");
+    assert_eq!(
+        first.recv_frame::<ClientMessage>().expect("first echo"),
+        hello
+    );
+
+    // Second client connects while the first is still connected: this only
+    // works because the hub created the next listening instance right away.
+    let second = PipeClient::connect_verified_with_policy(&name, 1500, &test_peer_policy())
+        .expect("second client");
+    recv_within(&accepted_rx, "second accept");
+    let obs = ClientMessage::Observation(sample_observation(1, Some("example.com"), None, true));
+    second.send_frame(&obs).expect("send second frame");
+    assert_eq!(
+        second.recv_frame::<ClientMessage>().expect("second echo"),
+        obs
+    );
+
+    // The first connection is still alive and independent of the second.
+    let status = HostMessage::Status(Status::new(StatusCode::HostError));
+    first.send_frame(&status).expect("send status frame");
+    assert_eq!(
+        first.recv_frame::<HostMessage>().expect("status echo"),
+        status
+    );
+
+    drop(first);
+    drop(second);
+    hub_thread.join().expect("hub thread");
+}
+
+#[test]
+fn hub_rejects_wrong_client_image_and_keeps_serving() {
+    let name = unique_pipe_name("hub-wrong-client");
+    // Production policy: only `stillontask-nm.exe` (this test binary differs).
+    let hub = Arc::new(PipeHub::bind(&name).expect("bind with production policy"));
+    assert_ne!(
+        test_exe_name().to_ascii_lowercase(),
+        "stillontask-nm.exe",
+        "test must run under a different image name"
+    );
+
+    for attempt in 0..2 {
+        let accept_hub = Arc::clone(&hub);
+        let accept_thread = thread::spawn(move || accept_hub.accept());
+        let client = PipeClient::connect(&name, 1500).expect("connect");
+        match accept_thread.join().expect("accept thread") {
+            Err(PipeError::PeerRejected) => {}
+            Ok(_) => panic!("attempt {attempt}: test binary must not pass the client policy"),
+            Err(other) => panic!("attempt {attempt}: expected PeerRejected, got {other:?}"),
+        }
+        // The hub closed the rejected connection. The second iteration proves
+        // the hub created its next listening instance and keeps serving.
+        let mut reader = &client;
+        match read_frame_or_eof(&mut reader) {
+            Ok(None) => {}
+            other => {
+                panic!("attempt {attempt}: rejected connection should be closed, got {other:?}")
+            }
+        }
+    }
+}
+
+#[test]
+fn verified_client_rejects_unlisted_server_and_accepts_allowed_name() {
+    let name = unique_pipe_name("client-verify");
+    // Server side accepts the test image so connections reach the worker.
+    let hub = Arc::new(PipeHub::bind_with_policy(&name, test_peer_policy()).expect("bind hub"));
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let server_hub = Arc::clone(&hub);
+    let server_thread = thread::spawn(move || {
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let client = server_hub.accept().expect("accept");
+            accepted_tx.send(()).unwrap();
+            workers.push(thread::spawn(move || {
+                // The rejected client sends nothing and closes: read gets EOF.
+                if let Ok(message) = client.recv_frame::<ClientMessage>() {
+                    assert_eq!(message, ClientMessage::Hello(Hello::new("0.1.0")));
+                    client
+                        .send_frame(&HostMessage::HelloAck(HelloAck::new("0.1.0")))
+                        .expect("send ack");
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().expect("worker");
+        }
+    });
+
+    assert_ne!(
+        test_exe_name().to_ascii_lowercase(),
+        "stillontask.exe",
+        "test must run under a different image name"
+    );
+    // Production client policy expects `stillontask.exe`: the test server is rejected.
+    match PipeClient::connect_verified(&name, 1500) {
+        Err(PipeError::PeerRejected) => {}
+        other => panic!("expected PeerRejected under production policy, got {other:?}"),
+    }
+    recv_within(&accepted_rx, "accept rejected client");
+
+    // With a policy that allows the test image name, verification succeeds.
+    let client = PipeClient::connect_verified_with_policy(&name, 1500, &test_peer_policy())
+        .expect("verified connect");
+    recv_within(&accepted_rx, "accept verified client");
+    client
+        .send_frame(&ClientMessage::Hello(Hello::new("0.1.0")))
+        .expect("send hello");
+    assert_eq!(
+        client.recv_frame::<HostMessage>().expect("read ack"),
+        HostMessage::HelloAck(HelloAck::new("0.1.0"))
+    );
+    drop(client);
+    server_thread.join().expect("server thread");
+}
+
+#[test]
+fn hub_bind_fails_closed_when_the_name_is_squatted() {
+    let name = unique_pipe_name("hub-squat");
+    let squatter = PipeServer::bind(&name).expect("squatting server");
+    match PipeHub::bind(&name) {
+        Err(PipeError::AlreadyExists) => {}
+        other => panic!("expected AlreadyExists, got {other:?}"),
+    }
+    match PipeHub::bind_with_policy(&name, test_peer_policy()) {
+        Err(PipeError::AlreadyExists) => {}
+        other => panic!("expected AlreadyExists, got {other:?}"),
+    }
+    drop(squatter);
+    let hub =
+        PipeHub::bind_with_policy(&name, test_peer_policy()).expect("bind after squatter exits");
+    drop(hub);
+    // Dropping the hub releases the name for a fresh bind.
+    let _rebound =
+        PipeHub::bind_with_policy(&name, test_peer_policy()).expect("rebind after hub drop");
+}
+
+#[test]
+fn hub_is_send_and_stop_unblocks_accept() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<PipeHub>();
+    assert_send_sync::<VerifiedClient>();
+
+    let name = unique_pipe_name("hub-stop");
+    let hub = Arc::new(PipeHub::bind_with_policy(&name, test_peer_policy()).expect("bind"));
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let accept_hub = Arc::clone(&hub);
+    let accept_thread = thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let _ = done_tx.send(accept_hub.accept());
+    });
+    recv_within(&started_rx, "accept thread start");
+    // Give the thread a moment to enter the blocking connect. `stop` works
+    // whether or not it has, so this only makes exercising the cancel path likely.
+    thread::sleep(Duration::from_millis(50));
+    hub.stop();
+
+    match recv_within(&done_rx, "accept to return after stop") {
+        Err(PipeError::Closed) => {}
+        Ok(_) => panic!("accept must not return a client after stop"),
+        Err(other) => panic!("expected Closed, got {other:?}"),
+    }
+    accept_thread.join().expect("accept thread");
+
+    // The stopped hub released its listening instance: the name is free again.
+    let _rebound = PipeHub::bind_with_policy(&name, test_peer_policy()).expect("rebind after stop");
+    drop(hub);
 }

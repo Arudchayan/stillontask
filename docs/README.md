@@ -4,6 +4,10 @@ Research, design and decisions for **StillOnTask**: a featherweight, free, MIT-l
 
 **Start here → [docs/decisions/0001-product-decisions.md](decisions/0001-product-decisions.md)** (locked decisions) · **[docs/research/00-synthesis.md](research/00-synthesis.md)** (Rev 3 — plan of record).
 
+## Implementation status (pre-alpha)
+
+In the repository now: `sot-core` (pure rule engine), `sot-store` (AEAD + DPAPI key wrap), `sot-copy` (66 built-in English L0–L2 lines), `sot-bridge` + `stillontask-nm` (protocol v1, hardened multi-client `PipeHub`, pinned extension ID), `sot-platform-windows` (foreground hook/UWP/idle/session/power/DPAPI/autostart/metrics), `sot-surface-windows` (no-activate card + Today window), `stillontask` (tray runtime: config, engine, encrypted snapshots, bridge ingest, cards, Today, menu), `companion/` (monitoring-only WXT MV3 extension + host registration scripts), `packaging/` (unsigned per-user NSIS installer + release staging) and CI workflows. Not yet verified: real-browser companion run, clean-VM install/uninstall, toast channel, real tray click-through. Next milestones are in [README.md](../README.md) and the synthesis.
+
 ## Locked decisions (31 Dec 2026)
 
 | | |

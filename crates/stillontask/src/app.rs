@@ -83,6 +83,8 @@ struct Activity {
     notification_state: Option<NotificationState>,
     /// A known conferencing executable is running (sampled once per tick).
     meeting_active: bool,
+    /// One of our own windows (Today/Settings) is foreground: never count it.
+    self_foreground: bool,
     /// Unpaused, unlocked, not suspended, foreground present and user not idle.
     active: bool,
 }
@@ -133,6 +135,8 @@ struct AppState {
     settings_flag: Arc<AtomicBool>,
     /// When the meeting-app guard last enumerated processes (throttled, lazy).
     meeting_checked_at: Option<Instant>,
+    /// Basename of this executable, lowercased; own windows are never counted.
+    own_exe: String,
 }
 
 impl AppState {
@@ -160,8 +164,10 @@ impl AppState {
                 idle_seconds: 0,
                 notification_state: None,
                 meeting_active: false,
+                self_foreground: false,
                 active: false,
             },
+            own_exe: current_process_exe_name(),
             log,
             runtime: None,
             ext: None,
@@ -790,7 +796,24 @@ fn show_gate(state: &AppState) -> ShowGate {
             .as_ref()
             .is_some_and(|app| app.is_fullscreen),
         meeting_active: state.activity.meeting_active,
+        own_window_active: state.activity.self_foreground,
     }
+}
+
+/// Basename of this executable, lowercased (`stillontask.exe` in production).
+fn current_process_exe_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "stillontask.exe".to_owned())
+}
+
+fn is_own_process(exe: &str, own_exe: &str) -> bool {
+    !own_exe.is_empty() && exe.eq_ignore_ascii_case(own_exe)
 }
 
 /// Applies a terminal card event to `runtime` and returns `(log line, rule
@@ -1011,7 +1034,16 @@ fn sync_now(state: &mut AppState) {
 }
 
 /// Stores `snapshot` when it differs from the previous one.
+///
+/// Our own windows (Today/Settings) are never counted as user activity: they
+/// set `self_foreground`, keep the previous external app for display, and the
+/// activity gate drops to inactive so no time is attributed while configuring.
 fn set_foreground(state: &mut AppState, snapshot: AppSnapshot) {
+    if is_own_process(&snapshot.exe, &state.own_exe) {
+        state.activity.self_foreground = true;
+        return;
+    }
+    state.activity.self_foreground = false;
     if state.activity.foreground.as_ref() == Some(&snapshot) {
         return;
     }
@@ -1063,18 +1095,19 @@ fn refresh_activity(state: &mut AppState) {
     let idle_seconds = idle::idle_seconds();
     let notification_state = session::user_notification_state().ok();
     let idle_threshold_seconds = configured_idle_threshold(state);
-    let active = is_user_active(
-        state.is_paused(),
-        state.suspended,
-        state.locked,
-        state.session_active,
-        notification_state,
-        IdleSample {
-            seconds: idle_seconds,
-            threshold_seconds: idle_threshold_seconds,
-        },
-        state.activity.foreground.is_some(),
-    );
+    let active = !state.activity.self_foreground
+        && is_user_active(
+            state.is_paused(),
+            state.suspended,
+            state.locked,
+            state.session_active,
+            notification_state,
+            IdleSample {
+                seconds: idle_seconds,
+                threshold_seconds: idle_threshold_seconds,
+            },
+            state.activity.foreground.is_some(),
+        );
     state.activity.idle_seconds = idle_seconds;
     state.activity.notification_state = notification_state;
     state.activity.active = active;
@@ -1196,12 +1229,16 @@ fn current_site(state: &AppState, now: Instant) -> Option<String> {
 
 /// Builds the Today-window view model from current activity and rule status.
 fn today_model(state: &AppState, now: Instant) -> TodayViewModel {
-    let current = match state.activity.foreground.as_ref() {
-        Some(app) => match current_site(state, now) {
-            Some(site) => format!("{} · {}", app.exe, site),
-            None => app.exe.clone(),
-        },
-        None => "No activity".to_owned(),
+    let current = if state.activity.self_foreground {
+        "StillOnTask window — not counted".to_owned()
+    } else {
+        match state.activity.foreground.as_ref() {
+            Some(app) => match current_site(state, now) {
+                Some(site) => format!("{} · {}", app.exe, site),
+                None => app.exe.clone(),
+            },
+            None => "No activity".to_owned(),
+        }
     };
     let (rules, note) = match state.runtime.as_ref() {
         Some(runtime) => {
@@ -1721,6 +1758,16 @@ fn log_tick(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_process_windows_never_count_as_activity() {
+        assert!(is_own_process("stillontask.exe", "stillontask.exe"));
+        assert!(is_own_process("StillOnTask.EXE", "stillontask.exe"));
+        assert!(!is_own_process("chrome.exe", "stillontask.exe"));
+        assert!(!is_own_process("", "stillontask.exe"));
+        assert!(!is_own_process("stillontask.exe", ""));
+        assert!(current_process_exe_name().ends_with(".exe"));
+    }
 
     #[test]
     fn meeting_guard_is_sampled_lazily_and_throttled() {

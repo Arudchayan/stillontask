@@ -348,6 +348,8 @@ pub struct ShowGate {
     pub foreground_fullscreen: bool,
     /// A known conferencing executable is running (windowed call guard).
     pub meeting_active: bool,
+    /// One of our own windows (Today/Settings) is focused; stay quiet.
+    pub own_window_active: bool,
 }
 
 /// A card may be shown only when nothing is suppressing surfaces.
@@ -361,6 +363,7 @@ pub fn show_allowed(gate: &ShowGate) -> bool {
             .is_none_or(|state| state.accepts_notifications())
         && !gate.foreground_fullscreen
         && !gate.meeting_active
+        && !gate.own_window_active
 }
 
 #[cfg(test)]
@@ -659,6 +662,7 @@ mod tests {
             notification_state: Some(NotificationState::AcceptsNotifications),
             foreground_fullscreen: false,
             meeting_active: false,
+            own_window_active: false,
         };
         assert!(show_allowed(&open));
         // A failed QUNS query does not veto on its own.
@@ -706,6 +710,10 @@ mod tests {
             },
             ShowGate {
                 meeting_active: true,
+                ..open
+            },
+            ShowGate {
+                own_window_active: true,
                 ..open
             },
         ] {
